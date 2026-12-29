@@ -1404,7 +1404,13 @@ struct DlssView
     bool reset;
     uint64_t lastUse;
 };
-static DlssView g_dv[2];
+// One DLSS feature at a time: a second one (e.g. DLAA plus upscaling while switching) costs hundreds
+// of MB, and on a 4 GB GPU that overcommit hung the GPU (DXGI_ERROR_DEVICE_HUNG) after fast F10 presses.
+static DlssView g_dv[1];
+// Set when DLSS is switched or the render resolution cvars are written: the game needs a few frames to
+// rebuild its render targets, and DLSS waits (game TAA runs) instead of creating a feature for them.
+static volatile double g_resChangedAt = -10.0;
+static const double kResSettleSec = 0.5;
 
 static void Fallback(const char* why)
 {
@@ -1829,6 +1835,8 @@ static bool RunTaa(ID3D11DeviceContext* c, ShaderRec* s, bool cs)
     if (InterlockedExchange(&g_wantRecreate, 0))
         for (auto& v : g_dv)
             ReleaseView(v);
+    if (!why && NowSec() - g_resChangedAt < kResSettleSec)
+        why = "waiting for the game to finish a resolution change";
     if (!why && !InitNgx(c))
         why = "NGX/DLSS not available (see log)";
     ID3DDeviceContextState* gameState = nullptr;
@@ -2024,6 +2032,7 @@ template <class T> struct CvarOverride
             if (cur != val || p[1] != val || !active)
             {
                 p[0] = val, p[1] = val;
+                g_resChangedAt = NowSec();
                 if (!active || written != val)
                     Log("%s = %g (game value %g)", name, (double)val, (double)game);
             }
@@ -2032,6 +2041,7 @@ template <class T> struct CvarOverride
         else if (active)
         {
             p[0] = game, p[1] = game;
+            g_resChangedAt = NowSec();
             active = false;
             Log("%s back to the game's value %g", name, (double)game);
         }
@@ -2273,6 +2283,14 @@ static void Toast(const char* t)
 
 static void SetEnabled(bool on)
 {
+    // Each switch makes the game rebuild its render targets: fast repeats pile up GPU memory.
+    static double lastSwitch = -10.0;
+    if (NowSec() - lastSwitch < 1.5)
+    {
+        Toast("DLSS: wait a moment between switches");
+        return;
+    }
+    lastSwitch = g_resChangedAt = NowSec();
     InterlockedExchange(&g_enabled, on ? 1 : 0);
     InterlockedExchange(&g_wantReset, 1);
     Log("DLSS %s", on ? "on" : "off (game TAA)");
