@@ -1,0 +1,11 @@
+*.dxbc
+mod/build/
+mod/out/
+probe/build/
+probe/out/
+testhost/run/
+nvngx_dlss.dll
+*.log
+*.bmp
+*.raw
+*.dmp

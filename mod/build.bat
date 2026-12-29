@@ -1,0 +1,31 @@
+@echo off
+rem Builds out\xinput1_3.dll (the Borderlands 3 DLSS mod) with MSVC x64.
+rem Needs NVIDIA's DLSS SDK (include + lib): DLSS_SDK, default D:\GRB-DLSS-Dev\sdk.
+setlocal
+if not defined DLSS_SDK set "DLSS_SDK=D:\GRB-DLSS-Dev\sdk"
+if not exist "%DLSS_SDK%\include\nvsdk_ngx.h" (
+  echo DLSS SDK not found at %DLSS_SDK% - set DLSS_SDK to the SDK folder
+  exit /b 1
+)
+set "VCV="
+for %%P in ("%ProgramFiles(x86)%\Microsoft Visual Studio\18\BuildTools" "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools" "%ProgramFiles%\Microsoft Visual Studio\2022\Community" "%ProgramFiles%\Microsoft Visual Studio\18\Community") do (
+  if not defined VCV if exist "%%~P\VC\Auxiliary\Build\vcvars64.bat" set "VCV=%%~P\VC\Auxiliary\Build\vcvars64.bat"
+)
+if not defined VCV (
+  echo MSVC vcvars64.bat not found
+  exit /b 1
+)
+call "%VCV%" >nul 2>nul || exit /b 1
+cd /d "%~dp0"
+if not exist build mkdir build
+if not exist out mkdir out
+fxc /nologo /T cs_5_0 /E main /O3 /Vn g_prepCode /Fh build\prep_cs.h src\prep.hlsl >nul || exit /b 1
+fxc /nologo /T cs_5_0 /E main /O3 /Vn g_finishCode /Fh build\finish_cs.h src\finish.hlsl >nul || exit /b 1
+fxc /nologo /T vs_5_0 /E vs /O3 /Vn g_overlayVs /Fh build\overlay_vs.h src\overlay.hlsl >nul || exit /b 1
+fxc /nologo /T ps_5_0 /E ps /O3 /Vn g_overlayPs /Fh build\overlay_ps.h src\overlay.hlsl >nul || exit /b 1
+ml64 /nologo /c /Fobuild\thunks.obj src\thunks.asm >nul || exit /b 1
+cl /nologo /c /O2 /MT /EHsc /std:c++17 /W3 /GS- /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /I"%DLSS_SDK%\include" /Ibuild /Fobuild\dlssmod.obj src\dlssmod.cpp || exit /b 1
+set LIBS=kernel32.lib user32.lib dxguid.lib d3d11.lib advapi32.lib "%DLSS_SDK%\lib\Windows_x86_64\x64\nvsdk_ngx_s.lib"
+link /nologo /DLL /OUT:out\xinput1_3.dll /DEF:src\xinput1_3.def /IMPLIB:build\xinput1_3.lib build\dlssmod.obj build\thunks.obj %LIBS% || exit /b 1
+copy /y config\BL3DLSS.ini out\ >nul
+echo Built out\xinput1_3.dll
