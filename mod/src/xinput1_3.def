@@ -1,0 +1,14 @@
+LIBRARY xinput1_3
+EXPORTS
+XInputGetState=T_XInputGetState @2
+XInputSetState=T_XInputSetState @3
+XInputGetCapabilities=T_XInputGetCapabilities @4
+XInputEnable=T_XInputEnable @5
+XInputGetDSoundAudioDeviceGuids=T_XInputGetDSoundAudioDeviceGuids @6
+XInputGetBatteryInformation=T_XInputGetBatteryInformation @7
+XInputGetKeystroke=T_XInputGetKeystroke @8
+T_XInputOrd100 @100 NONAME
+T_XInputOrd101 @101 NONAME
+T_XInputOrd102 @102 NONAME
+T_XInputOrd103 @103 NONAME
+BL3DLSS_Version
