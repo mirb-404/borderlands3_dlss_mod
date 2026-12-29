@@ -267,7 +267,7 @@ int main()
             if (f == frames / 3)
             {
                 FILE* cf = fopen("BL3DLSS\\command.txt", "w");
-                fputs("menu\n", cf);
+                fputs(EnvInt("HOST_PIN", 0) ? "pin\n" : "menu\n", cf);
                 fclose(cf);
                 Sleep(300);
             }
@@ -321,9 +321,11 @@ int main()
             }
         fclose(bf);
         const uint8_t* border = (const uint8_t*)m.pData + 49 * m.RowPitch + 49 * 4;  // 2 px border
-        const uint8_t* inside = (const uint8_t*)m.pData + 300 * m.RowPitch + 700 * 4; // panel background
+        const bool pin = EnvInt("HOST_PIN", 0) != 0; // compact 2-row status panel
+        const uint8_t* inside = (const uint8_t*)m.pData + (pin ? 114 : 300) * m.RowPitch + (pin ? 300 : 700) * 4;
+        const uint8_t* below = (const uint8_t*)m.pData + 200 * m.RowPitch + 300 * 4;
         printf("menu: border %u %u %u, inside %u %u %u\n", border[0], border[1], border[2], inside[0], inside[1], inside[2]);
-        bool okm = border[2] > 120 && border[0] < 90 && inside[0] < 20 && inside[2] < 25;
+        bool okm = border[2] > 120 && border[0] < 90 && inside[0] < 20 && inside[2] < 25 && (!pin || below[2] > 100);
         c->Unmap(st, 0);
         printf(okm ? "PASS menu drawn\n" : "FAIL menu not found in the back buffer\n");
         if (!okm)
