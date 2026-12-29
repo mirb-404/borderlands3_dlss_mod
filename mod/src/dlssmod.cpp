@@ -22,7 +22,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11_4.h>
-#include <dxgi1_2.h>
+#include <dxgi1_4.h>
 #include <stdio.h>
 #include <share.h>
 #include <stdint.h>
@@ -41,7 +41,7 @@
 #include "overlay_ps.h"
 #include "font.h"       // kFontAtlas (license notice in font.h)
 
-#define MOD_VERSION "0.2.1"
+#define MOD_VERSION "0.3.0"
 
 // ================================================================== proxy exports
 extern "C" void* g_thunkTargets[48];
@@ -135,6 +135,7 @@ struct Config
     int menuKey = 0x24;       // Home: in-game menu (0 = off)
     int upscale = 1;          // 1: the game's TAA upsamples (r.TemporalAA.Upsampling) and DLSS does it
     float renderScale = 0.0f; // 0: the game's Resolution Scale; else the mod sets r.ScreenPercentage
+    int keepOnScreen = 0;     // 1: closing the menu with Home leaves a compact status panel on screen
 };
 static Config g_cfg;
 static wchar_t g_iniPath[MAX_PATH];
@@ -178,6 +179,7 @@ static void LoadConfig(bool startup)
     c.menuKey = IniInt(L"MenuKey", c.menuKey);
     c.upscale = IniInt(L"Upscale", c.upscale);
     c.renderScale = IniFloat(L"RenderScale", c.renderScale);
+    c.keepOnScreen = IniInt(L"KeepOnScreen", c.keepOnScreen);
     if (c.renderScale != 0 && (c.renderScale < 0.3f || c.renderScale > 1.0f))
         c.renderScale = 0;
     wchar_t tw[512];
@@ -1689,6 +1691,20 @@ static DXGI_FORMAT TypedFmt(DXGI_FORMAT f)
 
 // Runs DLSS in place of a TAA draw or dispatch. Returns false to let the game's pass run.
 static uint32_t g_inW, g_inH, g_outW, g_outH; // last DLSS frame: render and output size
+static IDXGIAdapter3* g_adapter3;               // the game's GPU, for the VRAM line in the status log
+
+static void NoteAdapter(ID3D11DeviceContext* c)
+{
+    if (g_adapter3)
+        return;
+    ID3D11Device* d = nullptr;
+    c->GetDevice(&d);
+    IDXGIDevice* dx = nullptr;
+    IDXGIAdapter* a = nullptr;
+    if (SUCCEEDED(d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dx)) && SUCCEEDED(dx->GetAdapter(&a)))
+        a->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&g_adapter3);
+    SafeRelease(a), SafeRelease(dx), SafeRelease(d);
+}
 
 static bool RunTaa(ID3D11DeviceContext* c, ShaderRec* s, bool cs)
 {
@@ -1809,6 +1825,7 @@ static bool RunTaa(ID3D11DeviceContext* c, ShaderRec* s, bool cs)
     }
     g_frame++;
     g_nTaaFrames++;
+    NoteAdapter(c);
     if (InterlockedExchange(&g_wantRecreate, 0))
         for (auto& v : g_dv)
             ReleaseView(v);
@@ -1991,13 +2008,17 @@ template <class T> struct CvarOverride
     T game;          // the game's own value
     T written;       // last value the mod wrote
     bool active;     // the mod's value is applied
-    void Apply(bool want, T val)
+    // Returns true when the game changed the value while the mod's value was applied.
+    bool Apply(bool want, T val)
     {
         if (!p)
-            return;
+            return false;
         T cur = p[0];
+        bool changedByGame = active && cur != written;
         if (!active || cur != written)
             game = cur; // set by the game (settings menu, scalability)
+        if (changedByGame && OnGameChange())
+            return true;
         if (want)
         {
             if (cur != val || p[1] != val || !active)
@@ -2014,6 +2035,15 @@ template <class T> struct CvarOverride
             active = false;
             Log("%s back to the game's value %g", name, (double)game);
         }
+        return false;
+    }
+    bool (*onGameChange)(T value) = nullptr; // true: stop overriding (the game's change wins)
+    bool OnGameChange()
+    {
+        if (!onGameChange || !onGameChange(game))
+            return false;
+        active = false; // keep the game's new value, written by the game itself
+        return true;
     }
 };
 static CvarOverride<int> g_cvTaau = {"r.TemporalAA.Upsampling"};
@@ -2050,8 +2080,24 @@ static void ResolveCvars()
     Log("Game cvars found: r.TemporalAA.Upsampling = %d, r.ScreenPercentage = %g", taau[0], sp[0]);
 }
 
+static void Toast(const char* t);
+static bool g_menuDirty;
+
+// The player changed Resolution Scale in the game's own menu while the mod set the render scale:
+// the latest change wins, so the mod hands render scale back to the game.
+static bool OnGameScaleChange(float v)
+{
+    Log("r.ScreenPercentage changed by the game to %g: render resolution back to the game's setting", v);
+    g_cfg.renderScale = 0, g_menuDirty = true;
+    char t[64];
+    sprintf_s(t, "Render resolution: game setting (%.0f%%)", v);
+    Toast(t);
+    return true;
+}
+
 static void ApplyCvars()
 {
+    g_cvScale.onGameChange = OnGameScaleChange;
     ResolveCvars();
     bool on = g_enabled != 0;
     g_cvTaau.Apply(on && g_cfg.upscale, 1);
@@ -2066,7 +2112,8 @@ static uint32_t g_grid[kMenuCols * kMenuRows];
 static int g_gridCols, g_gridRows; // used part; 0 rows = nothing to draw
 static volatile LONG g_gridVersion;
 static SRWLOCK g_gridLock = SRWLOCK_INIT;
-static volatile bool g_menuOpen;
+static volatile bool g_menuOpen;   // full menu, keyboard captured
+static volatile bool g_menuPinned; // compact status panel, the game keeps its input
 // Failsafes: the menu only holds game input while it is actually on screen, and closes by itself after
 // kMenuIdleSec without a key. Esc also closes it from the game's own window thread.
 static volatile double g_menuDrawnAt; // last time the overlay drew the open menu
@@ -2083,7 +2130,6 @@ static void CloseMenu(const char* why)
     Log("Menu closed (%s)", why);
 }
 static int g_menuSel;
-static bool g_menuDirty;
 static char g_toast[64];
 static double g_toastUntil;
 enum
@@ -2092,6 +2138,7 @@ enum
     kItemDlss,
     kItemUpscale,
     kItemPreset,
+    kItemPin,
     kItemSave,
     kItemCount
 };
@@ -2143,7 +2190,7 @@ static void RebuildGrid()
     uint32_t g[kMenuCols * kMenuRows] = {};
     int cols = 0, rows = 0;
     char b[96];
-    if (g_menuOpen)
+    if (g_menuOpen || g_menuPinned)
     {
         GridPut(g, 0, 0, "Borderlands 3 DLSS " MOD_VERSION, cCyan);
         uint32_t iw = g_inW, ih = g_inH, ow = g_outW, oh = g_outH;
@@ -2159,6 +2206,16 @@ static void RebuildGrid()
         if (g_fpsNow > 0)
             sprintf_s(b + strlen(b), sizeof(b) - strlen(b), "  %.0f FPS", g_fpsNow);
         GridPut(g, 1, 0, b, g_enabled ? cGreen : cYellow);
+        if (!g_menuOpen)
+        {
+            int w = std::max((int)strlen(b), 26);
+            AcquireSRWLockExclusive(&g_gridLock);
+            memcpy(g_grid, g, sizeof(g));
+            g_gridCols = w, g_gridRows = 2; // the shader reads the first w of each kMenuCols row (repacked)
+            ReleaseSRWLockExclusive(&g_gridLock);
+            InterlockedIncrement(&g_gridVersion);
+            return;
+        }
         auto item = [&](int row, int id, const char* label, const char* value) {
             bool sel = g_menuSel == id;
             GridPut(g, row, 0, sel ? ">" : " ", cYellow);
@@ -2182,15 +2239,17 @@ static void RebuildGrid()
         item(4, kItemDlss, "DLSS", g_enabled ? "on" : "off (game TAA)");
         item(5, kItemUpscale, "Upscaling", g_cfg.upscale ? "on (DLSS to output)" : "off (game stretches)");
         item(6, kItemPreset, "Preset", PresetName(g_cfg.preset));
-        item(7, kItemSave, g_menuDirty ? "Save to BL3DLSS.ini (Enter) *" : "Save to BL3DLSS.ini (Enter)", nullptr);
+        item(7, kItemPin, "Keep status on", g_cfg.keepOnScreen ? "on (Home: play with it)" : "off");
+        item(8, kItemSave, g_menuDirty ? "Save to BL3DLSS.ini (Enter) *" : "Save to BL3DLSS.ini (Enter)", nullptr);
         if (!g_cvarsResolved)
-            GridPut(g, 9, 0, "Render resolution control not found:", cYellow),
-                GridPut(g, 10, 0, "using the game's Resolution Scale.", cYellow);
+            GridPut(g, 10, 0, "Render resolution control not found:", cYellow),
+                GridPut(g, 11, 0, "using the game's Resolution Scale.", cYellow);
         else if (g_cfg.renderScale > 0)
-            GridPut(g, 9, 0, "Render resolution set by the mod (game's own ignored).", cGrey);
+            GridPut(g, 10, 0, "Set by the mod until changed in the game's menu.", cGrey);
         else
-            GridPut(g, 9, 0, "Render resolution: the game's Resolution Scale.", cGrey);
-        GridPut(g, 12, 0, "Up/Down select  Left/Right change  Home/Esc close", cGrey);
+            GridPut(g, 10, 0, "Render resolution: the game's Resolution Scale.", cGrey);
+        GridPut(g, 12, 0, g_cfg.keepOnScreen ? "Up/Down  Left/Right  Home play  Esc close" :
+                                               "Up/Down select  Left/Right change  Home/Esc close", cGrey);
         cols = kMenuCols, rows = kMenuRows;
     }
     else if (NowSec() < g_toastUntil)
@@ -2230,7 +2289,7 @@ static LRESULT CALLBACK MenuWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     if (g_menuOpen && NowSec() - g_menuDrawnAt > kMenuUnseenSec)
         CloseMenu("not on screen"); // never block input for a menu the player cannot see
     if (g_menuOpen && m == WM_KEYDOWN && w == VK_ESCAPE)
-        CloseMenu("Esc");
+        g_menuPinned = false, CloseMenu("Esc");
     if (g_menuOpen)
         switch (m)
         {
@@ -2267,6 +2326,7 @@ static void SaveMenuSettings()
     WritePrivateProfileStringW(L"DLSS", L"RenderScale", v, g_iniPath);
     swprintf_s(v, L"%d", g_cfg.preset);
     WritePrivateProfileStringW(L"DLSS", L"Preset", v, g_iniPath);
+    WritePrivateProfileStringW(L"DLSS", L"KeepOnScreen", g_cfg.keepOnScreen ? L"1" : L"0", g_iniPath);
     g_menuDirty = false;
     Log("Menu: settings saved (DLSS %d, upscale %d, render scale %.3f, preset %d)", (int)g_enabled, g_cfg.upscale,
         g_cfg.renderScale, g_cfg.preset);
@@ -2298,10 +2358,12 @@ static void MenuTick()
     bool toggle = InterlockedExchange(&g_menuToggleCmd, 0) != 0;
     if ((g_cfg.menuKey && pressed(g_cfg.menuKey)) || toggle)
     {
+        // Home: closed/pinned -> menu (keys captured); menu -> pinned status (if kept on) or closed.
         g_menuOpen = !g_menuOpen;
+        g_menuPinned = !g_menuOpen && g_cfg.keepOnScreen;
         if (g_menuOpen)
             SubclassGameWindow(), g_menuDrawnAt = g_menuInputAt = NowSec();
-        Log("Menu %s", g_menuOpen ? "opened" : "closed");
+        Log("Menu %s", g_menuOpen ? "opened" : g_menuPinned ? "pinned (status kept on screen)" : "closed");
         changed = true;
     }
     if (!g_menuOpen && g_cfg.toggleKey && pressed(g_cfg.toggleKey))
@@ -2313,7 +2375,7 @@ static void MenuTick()
     if (g_menuOpen)
     {
         if (pressed(VK_ESCAPE))
-            g_menuOpen = false, changed = true;
+            g_menuOpen = false, g_menuPinned = false, changed = true;
         if (pressed(VK_UP, true))
             g_menuSel = (g_menuSel + kItemCount - 1) % kItemCount, changed = true;
         if (pressed(VK_DOWN, true))
@@ -2356,6 +2418,9 @@ static void MenuTick()
                 Log("Menu: preset %s", kPresets[i].name);
                 break;
             }
+            case kItemPin:
+                g_cfg.keepOnScreen = !g_cfg.keepOnScreen, g_menuDirty = true;
+                break;
             case kItemSave:
                 if (enter)
                     SaveMenuSettings();
@@ -2378,14 +2443,15 @@ static void MenuTick()
     // Refresh the open menu twice a second for the status line; drop expired notices.
     static double lastRefresh;
     static bool toastShown;
-    static bool openShown;
+    static bool openShown, pinShown;
     bool toastNow = NowSec() < g_toastUntil;
-    if (changed || (g_menuOpen && NowSec() - lastRefresh > 0.5) || toastShown != toastNow || openShown != g_menuOpen)
+    if (changed || ((g_menuOpen || g_menuPinned) && NowSec() - lastRefresh > 0.5) || toastShown != toastNow ||
+        openShown != g_menuOpen || pinShown != g_menuPinned)
     {
         lastRefresh = NowSec();
         RebuildGrid();
     }
-    toastShown = toastNow, openShown = g_menuOpen;
+    toastShown = toastNow, openShown = g_menuOpen, pinShown = g_menuPinned;
 }
 
 // Render thread, right after a game draw into the back buffer (RT0 still bound).
@@ -2526,6 +2592,10 @@ static void LogStatus(const char* why)
         dt > 0 ? (f - lf) / dt : 0.0, d, f, (long long)g_nViewUbs, (long long)g_nViewReadbacks, (long)g_shaderCount,
         g_lastFallback[0] ? ", last fallback: " : "", g_lastFallback);
     lt = taa, ld = d, lf = f, lastT = t;
+    DXGI_QUERY_VIDEO_MEMORY_INFO vm = {};
+    if (g_adapter3 && SUCCEEDED(g_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vm)))
+        Log("VRAM: %llu MB used of %llu MB budget", (unsigned long long)(vm.CurrentUsage >> 20),
+            (unsigned long long)(vm.Budget >> 20));
 }
 
 static void RunCommand(const char* line)
@@ -2555,6 +2625,8 @@ static void RunCommand(const char* line)
         LogStatus("command");
     else if (!_stricmp(line, "menu"))
         InterlockedExchange(&g_menuToggleCmd, 1);
+    else if (!_stricmp(line, "pin"))
+        g_menuOpen = false, g_menuPinned = !g_menuPinned;
     else if (!_stricmp(line, "passlog"))
         g_passLogLines = 0, InterlockedExchange(&g_passLog, 1);
     else if (!_strnicmp(line, "upscale ", 8))
