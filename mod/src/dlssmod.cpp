@@ -142,7 +142,7 @@ struct Config
     int reflex = 0;           // NVIDIA Reflex Low Latency: 0 off (no NVAPI calls at all), 1 on, 2 on + boost
     int reflexMarkerOpt = 1;  // let the driver use the latency markers to optimize
     int reflexMarkers = 1;    // send latency markers (0: only SetSleepMode + Sleep, no latency report)
-    int reflexBasic = 1;      // 1: basic Reflex: low latency mode + one Sleep per frame after Present (render
+    int reflexBasic = 0;      // 1: basic Reflex: low latency mode + one Sleep per frame after Present (render
                               // thread). No latency markers, no input hooks, no game-thread sleep.
     int reflexMeasureOff = 0; // 1: with Reflex off, still send markers and read the latency report (no sleep)
     int gpuCrumbs = 1;        // GPU breadcrumbs: on a lost device, log how far the GPU got in the last frames

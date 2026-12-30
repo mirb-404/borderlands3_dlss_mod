@@ -11,9 +11,10 @@ like the HUD, menus and effects, looks the same as before.
 - DLSS presets F, J, K, L and M
 - NVIDIA Reflex Low Latency (off, on, on + boost).
   Off by default: switch it on in the Home menu (or `Reflex=1` in `BL3DLSS.ini`).
-  Basic mode by default (`ReflexBasic=1`): the driver's low latency mode plus one wait per frame after
-  the frame is shown, with nothing else hooked; no latency number in the menu. `ReflexBasic=0` turns on
-  the full integration (game-thread wait, latency markers), which hung the GPU on a laptop RTX 3050 Ti.
+  Full Reflex with latency markers and the driver's latency report (Input->GPU in the menu). If the
+  markers go wrong in play, the mod switches to basic Reflex (`ReflexBasic=1`: one wait per frame after
+  the frame is shown, nothing else hooked) for the session. Measured: DLAA 38-39 ms -> 25-27 ms; see
+  [docs/REFLEX_REPORT.md](docs/REFLEX_REPORT.md).
 - Render resolution from 100% down to 33%, or keep using the game's own Resolution Scale
 - In-game menu on the Home key, with FPS, frame time and Reflex latency (input to GPU done)
 - F10 to flip between DLSS and the game's own TAA and compare
