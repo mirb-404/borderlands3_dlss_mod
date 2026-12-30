@@ -23,6 +23,11 @@ like the HUD, menus and effects, looks the same as before.
 - A log file with your FPS, video memory use and Reflex latency
 
 <p align="center">
+  <img src="docs/images/menu.png" width="800" alt="The mod menu in game, opened with the Home key" /><br />
+  <em>Press <b>Home</b> in gameplay to open the mod menu: DLSS mode and FPS, frame time and Reflex latency, then the settings.</em>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/NVIDIA-DLSS-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="NVIDIA DLSS" />
   <img src="https://img.shields.io/badge/NVIDIA-DLAA-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="NVIDIA DLAA" />
   <img src="https://img.shields.io/badge/NVIDIA-Reflex-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="NVIDIA Reflex" />
@@ -65,6 +70,27 @@ Uninstall: delete `xinput1_3.dll`, `BL3DLSS.ini` and the `BL3DLSS` folder.
 
 Menu items: Render resolution, DLSS, Upscaling, Preset, NVIDIA Reflex (off / on / on + boost),
 Reflex sleep (auto / game thread / render thread / driver; leave it on auto), Keep status on, Save.
+
+### DLSS and Upscaling: what each switch does
+
+They are two different switches:
+
+- **DLSS** decides who does the anti-aliasing: DLSS (on) or the game's own TAA (off).
+- **Upscaling** decides who brings the render resolution up to your screen resolution: DLSS (on) or
+  the game (off, "game stretches").
+
+| DLSS | Upscaling | Render resolution | Result |
+|---|---|---|---|
+| on | on | below 100% | DLSS Super Resolution: renders smaller, DLSS outputs full resolution. Best for frame rate |
+| on | any | 100% | **DLAA**: no upscaling, DLSS only cleans and sharpens the full-resolution image. Best image |
+| on | off | below 100% | DLSS anti-aliasing at the lower resolution, then the game's own stretch: softer, rarely useful |
+| off | any | any | The game's own TAA (as without the mod) |
+
+**Want no upscaling, just a sharper image than the game's TAA?** Set Render resolution to
+**100% DLAA**. Turning Upscaling off at a lower resolution does not do that: the image is still
+rendered smaller, only stretched by the game instead of DLSS. DLAA costs more GPU time than the
+game's TAA (on a laptop RTX 3050 Ti at 2560x1440: about 54 FPS in Borderlands 3, against 60 FPS
+at 67%).
 
 Changes apply about 1 s after your last key press, one switch at a time (at least 3 s apart), and
 Reflex pauses briefly around a resolution or DLSS change. The menu shows "Applying..." until then.
