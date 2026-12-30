@@ -9,7 +9,11 @@ like the HUD, menus and effects, looks the same as before.
 
 - DLSS upscaling and DLAA (DLSS at full resolution, for the best image)
 - DLSS presets F, J, K, L and M
-- NVIDIA Reflex Low Latency (off, on, on + boost), added the way games with built-in Reflex do it
+- NVIDIA Reflex Low Latency (off, on, on + boost).
+  Off by default: switch it on in the Home menu (or `Reflex=1` in `BL3DLSS.ini`).
+  Basic mode by default (`ReflexBasic=1`): the driver's low latency mode plus one wait per frame after
+  the frame is shown, with nothing else hooked; no latency number in the menu. `ReflexBasic=0` turns on
+  the full integration (game-thread wait, latency markers), which hung the GPU on a laptop RTX 3050 Ti.
 - Render resolution from 100% down to 33%, or keep using the game's own Resolution Scale
 - In-game menu on the Home key, with FPS, frame time and Reflex latency (input to GPU done)
 - F10 to flip between DLSS and the game's own TAA and compare
@@ -56,10 +60,14 @@ Uninstall: delete `xinput1_3.dll`, `BL3DLSS.ini` and the `BL3DLSS` folder.
 | Left / Right | Change the setting |
 | Enter | Save your settings |
 | Esc | Close the menu |
-| F10 | DLSS on/off (wait a second or two between presses) |
+| F10 | DLSS on/off (applies after about a second) |
 
 Menu items: Render resolution, DLSS, Upscaling, Preset, NVIDIA Reflex (off / on / on + boost),
 Reflex sleep (auto / game thread / render thread / driver; leave it on auto), Keep status on, Save.
+
+Changes apply about 1 s after your last key press, one switch at a time (at least 3 s apart), and
+Reflex pauses briefly around a resolution or DLSS change. The menu shows "Applying..." until then.
+Quick switches back to back hung the GPU on a laptop RTX 3050 Ti; this keeps them apart.
 
 While the menu is open, your keys only control the menu, not the game. It closes by itself during
 loading screens and pause menus, or if you leave it alone for a minute.

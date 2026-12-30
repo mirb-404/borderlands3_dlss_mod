@@ -139,8 +139,13 @@ struct Config
     int upscale = 1;          // 1: the game's TAA upsamples (r.TemporalAA.Upsampling) and DLSS does it
     float renderScale = 0.0f; // 0: the game's Resolution Scale; else the mod sets r.ScreenPercentage
     int keepOnScreen = 0;     // 1: closing the menu with Home leaves a compact status panel on screen
-    int reflex = 1;           // NVIDIA Reflex Low Latency: 0 off, 1 on, 2 on + boost
+    int reflex = 0;           // NVIDIA Reflex Low Latency: 0 off (no NVAPI calls at all), 1 on, 2 on + boost
     int reflexMarkerOpt = 1;  // let the driver use the latency markers to optimize
+    int reflexMarkers = 1;    // send latency markers (0: only SetSleepMode + Sleep, no latency report)
+    int reflexBasic = 1;      // 1: basic Reflex: low latency mode + one Sleep per frame after Present (render
+                              // thread). No latency markers, no input hooks, no game-thread sleep.
+    int reflexMeasureOff = 0; // 1: with Reflex off, still send markers and read the latency report (no sleep)
+    int gpuCrumbs = 1;        // GPU breadcrumbs: on a lost device, log how far the GPU got in the last frames
     int reflexSleep = 1;      // where Reflex sleeps: 1 auto, 2 after Present, 3 game thread, 0 driver only
 };
 static Config g_cfg;
@@ -188,7 +193,13 @@ static void LoadConfig(bool startup)
     c.keepOnScreen = IniInt(L"KeepOnScreen", c.keepOnScreen);
     c.reflex = std::min(std::max(IniInt(L"Reflex", c.reflex), 0), 2);
     c.reflexMarkerOpt = IniInt(L"ReflexMarkerOptimize", c.reflexMarkerOpt);
+    c.reflexMarkers = IniInt(L"ReflexMarkers", c.reflexMarkers);
+    c.gpuCrumbs = IniInt(L"GpuBreadcrumbs", c.gpuCrumbs);
+    c.reflexMeasureOff = IniInt(L"ReflexMeasureWhenOff", c.reflexMeasureOff);
+    c.reflexBasic = IniInt(L"ReflexBasic", c.reflexBasic);
     c.reflexSleep = std::min(std::max(IniInt(L"ReflexSleep", c.reflexSleep), 0), 3);
+    if (c.reflexBasic) // the full integration (markers, game-thread sleep) is used only with ReflexBasic=0
+        c.reflexMarkers = 0, c.reflexSleep = 2, c.reflexMeasureOff = 0;
     if (c.renderScale != 0 && (c.renderScale < 0.3f || c.renderScale > 1.0f))
         c.renderScale = 0;
     wchar_t tw[512];
@@ -821,7 +832,7 @@ static void STDMETHODCALLTYPE Hk_DrawInstanced(ID3D11DeviceContext* c, UINT vc, 
 
 static void STDMETHODCALLTYPE Hk_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y, UINT z)
 {
-    if (g_rsPending)
+    if (g_rsPending && !t_inMod) // the mod's own calls (DLSS, menu) never start a frame
         ReflexRenderStart();
     bool game = !t_inMod && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
     if (game && g_curCs && RunTaa(c, g_curCs, true))
@@ -834,7 +845,7 @@ static void STDMETHODCALLTYPE Hk_Dispatch(ID3D11DeviceContext* c, UINT x, UINT y
 static HRESULT STDMETHODCALLTYPE Hk_Map(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags,
                                         D3D11_MAPPED_SUBRESOURCE* m)
 {
-    if (g_rsPending)
+    if (g_rsPending && !t_inMod) // the mod's own calls (DLSS, menu) never start a frame
         ReflexRenderStart();
     HRESULT hr = ((PFN_Map)OrigCtx(c, C_Map))(c, r, sub, type, flags, m);
     if (FAILED(hr) || !m || !m->pData || sub != 0 || t_inMod || type != D3D11_MAP_WRITE_DISCARD ||
@@ -1392,6 +1403,66 @@ static void DiagMotion(ID3D11DeviceContext* c, ID3D11Resource* mv, ID3D11Resourc
         Log("diag: motion image %ls (%ux%u)", p, ow, oh);
 }
 
+// ================================================================== GPU breadcrumbs
+// An event query after each stage of a frame (the game's work up to TAA, the mod's DLSS steps, the menu
+// overlay, Present). The render thread polls them without flushing; when the device is lost (DXGI
+// DEVICE_HUNG / REMOVED), CrumbDump logs which stages the GPU finished in the last 8 frames: the first
+// stage not done is where the GPU stopped.
+enum { kCrFrame, kCrPrep, kCrEval, kCrEvalDone, kCrFinish, kCrOverlay, kCrOverlayDone, kCrPresent, kCrCount };
+static const char* const kCrNames[] = {"frame start", "DLSS prep", "DLSS evaluate", "DLSS evaluated", "DLSS finish+copy",
+                                       "menu overlay", "menu overlay done", "Present"};
+struct CrumbFrame
+{
+    uint64_t frame;
+    ID3D11Query* q[kCrCount];
+    bool issued[kCrCount], done[kCrCount];
+    double t[kCrCount];
+};
+static CrumbFrame g_cr[8];
+static uint64_t g_crFrame;
+static ID3D11Device* g_crDev;          // AddRef'd, render thread sets it once
+static ID3D11DeviceContext* g_crCtx;   // the game's immediate context (AddRef'd)
+static bool g_crFailed;
+
+static void Crumb(ID3D11DeviceContext* c, int stage)
+{
+    if (!g_cfg.gpuCrumbs || g_crFailed || !c || c->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        return;
+    InModScope guard;
+    if (!g_crDev)
+    {
+        c->GetDevice(&g_crDev);
+        D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+        for (auto& f : g_cr)
+            for (auto& q : f.q)
+                if (FAILED(g_crDev->CreateQuery(&qd, &q)))
+                    g_crFailed = true;
+        if (g_crFailed)
+            return Log("GPU breadcrumbs unavailable");
+        g_crCtx = c, c->AddRef();
+        Log("GPU breadcrumbs on");
+    }
+    if (stage == kCrFrame)
+    {
+        CrumbFrame& f = g_cr[++g_crFrame & 7];
+        f.frame = g_crFrame;
+        memset(f.issued, 0, sizeof(f.issued)), memset(f.done, 0, sizeof(f.done));
+    }
+    CrumbFrame& f = g_cr[g_crFrame & 7];
+    c->End(f.q[stage]);
+    f.issued[stage] = true, f.done[stage] = false, f.t[stage] = NowSec();
+    if (stage != kCrPresent)
+        return;
+    for (auto& o : g_cr) // which stages has the GPU finished (no flush, no wait)
+        for (int s = 0; s < kCrCount; s++)
+        {
+            BOOL b = FALSE;
+            if (o.issued[s] && !o.done[s] && c->GetData(o.q[s], &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK)
+                o.done[s] = true;
+        }
+}
+static void CrumbDump(const char* via, HRESULT hr);
+
 // ================================================================== DLSS
 static bool g_ngxReady, g_ngxFailed;
 static NVSDK_NGX_Parameter* g_ngxCaps;
@@ -1425,6 +1496,17 @@ static DlssView g_dv[1];
 // Set when DLSS is switched or the render resolution cvars are written: the game needs a few frames to
 // rebuild its render targets, and DLSS waits (game TAA runs) instead of creating a feature for them.
 static volatile double g_resChangedAt = -10.0;
+// Staged settings (the switch failsafe, see StagedApply): what the menu shows and saves.
+struct UiSettings
+{
+    int enabled, upscale, preset, reflex, reflexSleep;
+    float scale;
+};
+static UiSettings g_ui;
+static volatile bool g_uiInit;
+static volatile double g_uiChangedAt, g_lastSwitchAt = -10.0, g_holdUntil;
+static int g_holdStep; // 0 no hold, 1 Reflex held before a switch, 2 held after it
+static bool SwitchPending();
 static const double kResSettleSec = 0.5;
 
 static void Fallback(const char* why)
@@ -1895,6 +1977,7 @@ static bool RunTaa(ID3D11DeviceContext* c, ShaderRec* s, bool cs)
         c1->CSSetConstantBuffers1(0, 2, cbs, firsts, nums);
         ID3D11ShaderResourceView* in[2] = {g_depthSrv, io.srv[io.vel]};
         ID3D11UnorderedAccessView* uo[2] = {v->depthUav, v->mvUav};
+        Crumb(c, kCrPrep);
         c->CSSetShader(g_csPrep, nullptr, 0);
         c->CSSetShaderResources(0, 2, in);
         c->CSSetUnorderedAccessViews(0, 2, uo, nullptr);
@@ -1920,7 +2003,9 @@ static bool RunTaa(ID3D11DeviceContext* c, ShaderRec* s, bool cs)
         ep.InReset = v->reset ? 1 : 0;
         ep.InMVScaleX = 1.0f; // MVs are already in render pixels
         ep.InMVScaleY = 1.0f;
+        Crumb(c, kCrEval);
         NVSDK_NGX_Result r = NGX_D3D11_EVALUATE_DLSS_EXT(c, v->handle, g_ngxParams, &ep);
+        Crumb(c, kCrEvalDone);
         if (NVSDK_NGX_SUCCEED(r))
         {
             // 3) alpha mask like the game's TAA, then into the game's TAA output(s)
@@ -1939,6 +2024,7 @@ static bool RunTaa(ID3D11DeviceContext* c, ShaderRec* s, bool cs)
             for (auto* o : io.out)
                 if (o)
                     c->CopySubresourceRegion(o, 0, 0, 0, 0, v->fin, 0, &box);
+            Crumb(c, kCrFinish);
             v->reset = false;
             g_evalFailures = 0;
             ok = true;
@@ -2126,8 +2212,15 @@ static void ReflexSetDevice(ID3D11Device* d)
         Log("Reflex: game device %p", d);
 }
 
+// Reflex code runs (markers, latency report) when Reflex is on, or off with ReflexMeasureWhenOff=1 (then
+// without low latency mode and without sleeping: the baseline for an off / on comparison).
+static volatile bool g_reflexHold; // set by StagedApply around a render-target switch: Reflex fully off
+static bool ReflexActive() { return !g_reflexHold && (g_cfg.reflex != 0 || g_cfg.reflexMeasureOff != 0); }
+
 static void Marker(int type, uint64_t frame)
 {
+    if (!g_cfg.reflexMarkers || g_reflexHold)
+        return;
     nv::MarkerParams p = {};
     p.version = nv::Ver<nv::MarkerParams>(1);
     p.frameID = frame;
@@ -2135,18 +2228,57 @@ static void Marker(int type, uint64_t frame)
     nv::SetLatencyMarker(g_reflexDev, &p);
 }
 
-static bool ReflexStatus(nv::SleepStatusParams& s)
+static bool ReflexStatus(nv::SleepStatusParams& s) // render thread only
 {
     memset(&s, 0, sizeof(s));
     s.version = nv::Ver<nv::SleepStatusParams>(1);
     return g_reflexDev && g_nvapiOk && nv::GetSleepStatus(g_reflexDev, &s) == 0;
 }
 
+// NVAPI calls on the game's device come only from the render thread (SetSleepMode, GetSleepStatus and
+// GetLatency, right after Present) and the game thread (Sleep and markers, as built-in Reflex does).
+// Other threads (status log, menu, sleep-site tuning) read the copies made here.
+static SRWLOCK g_nvSnapLock = SRWLOCK_INIT;
+static nv::LatencyResult g_lrPoll, g_lrSnap;
+static nv::SleepStatusParams g_ssSnap;
+static bool g_ssSnapOk, g_lrSnapOk;
+
+static void ReflexPoll() // render thread, after Present
+{
+    static double last;
+    double t = NowSec();
+    if (t - last < 0.5)
+        return;
+    last = t;
+    nv::SleepStatusParams s;
+    bool sok = ReflexStatus(s);
+    memset(&g_lrPoll, 0, sizeof(g_lrPoll));
+    g_lrPoll.version = nv::Ver<nv::LatencyResult>(1);
+    bool lok = g_cfg.reflexMarkers && nv::GetLatency(g_reflexDev, &g_lrPoll) == 0;
+    AcquireSRWLockExclusive(&g_nvSnapLock);
+    g_ssSnap = s, g_ssSnapOk = sok;
+    if (lok)
+        memcpy(&g_lrSnap, &g_lrPoll, sizeof(g_lrSnap));
+    g_lrSnapOk = lok;
+    ReleaseSRWLockExclusive(&g_nvSnapLock);
+    if (sok)
+        InterlockedExchange(&g_reflexActive, s.lowLatencyMode); // the driver takes a moment to report it
+}
+
+static bool ReflexStatusSnap(nv::SleepStatusParams& s) // any thread
+{
+    AcquireSRWLockShared(&g_nvSnapLock);
+    s = g_ssSnap;
+    bool ok = g_ssSnapOk;
+    ReleaseSRWLockShared(&g_nvSnapLock);
+    return ok;
+}
+
 // Render thread, once per frame (cheap when nothing changed).
 static void ApplyReflex()
 {
-    int want = g_cfg.reflex;
-    want |= g_cfg.reflexMarkerOpt << 4; // re-apply when either changes
+    int want = g_reflexHold ? 0 : g_cfg.reflex;
+    want |= (g_cfg.reflexMarkerOpt && g_cfg.reflexMarkers) << 4; // re-apply when either changes
     if (want == g_reflexApplied || !g_reflexDev)
         return;
     g_reflexApplied = want;
@@ -2155,14 +2287,14 @@ static void ApplyReflex()
     p.version = nv::Ver<nv::SleepModeParams>(1);
     p.lowLatencyMode = want >= 1;
     p.lowLatencyBoost = want == 2;
-    p.useMarkersToOptimize = g_cfg.reflexMarkerOpt != 0;
+    p.useMarkersToOptimize = g_cfg.reflexMarkerOpt != 0 && g_cfg.reflexMarkers != 0;
     int st = nv::SetSleepMode(g_reflexDev, &p);
 
     nv::SleepStatusParams s;
     bool got = ReflexStatus(s);
     InterlockedExchange(&g_reflexActive, got && s.lowLatencyMode);
-    Log("Reflex: %s requested -> SetSleepMode %d; driver low latency %s%s", want == 2 ? "on + boost" : want ? "on" : "off",
-        st, !got ? "unknown" : s.lowLatencyMode ? "on" : "off", got && s.cplVsyncOn ? " (control panel forces VSync on)" : "");
+    Log("Reflex: %s requested (markers %s, sleep site %d) -> SetSleepMode %d; driver low latency %s%s",
+        want == 2 ? "on + boost" : want ? "on" : "off", g_cfg.reflexMarkers ? "on" : "off", g_cfg.reflexSleep, st, !got ? "unknown" : s.lowLatencyMode ? "on" : "off", got && s.cplVsyncOn ? " (control panel forces VSync on)" : "");
 }
 
 // ---- frame ids and sleep sites
@@ -2208,11 +2340,16 @@ static void SimEnd(uint64_t id) // SIMULATION_END once per frame, from whichever
         }
 }
 
+static volatile double g_lastSleepAt, g_lastSleepMs, g_maxSleepMs; // for the lost-device report
 static void ReflexSleep()
 {
+    if (!g_cfg.reflex || g_reflexHold)
+        return; // measuring only, or held off around a switch
     double t0 = NowSec();
     nv::Sleep(g_reflexDev);
-    g_sleepMs += (NowSec() - t0) * 1000, g_sleepN++;
+    double ms = (NowSec() - t0) * 1000;
+    g_sleepMs += ms, g_sleepN++;
+    g_lastSleepAt = t0, g_lastSleepMs = ms, g_maxSleepMs = std::max((double)g_maxSleepMs, ms);
 }
 
 // A simulation frame starts: on the game thread once it is known (where the game reads input), else on
@@ -2231,7 +2368,7 @@ static void SimFrameStart(bool gameThread, bool sleep)
 // Called first thing in every hooked input / message function.
 static void FrameSource(int src)
 {
-    if (!g_reflexDev || t_inMod)
+    if (!g_reflexDev || t_inMod || !ReflexActive())
         return;
     DWORD tid = GetCurrentThreadId();
     SrcStat* row = g_src[src];
@@ -2258,14 +2395,19 @@ static void FrameSource(int src)
 
 // Driver latency report: average input (simulation start) -> GPU done over the newest 64 frames
 // (only frames from minId on).
-static nv::LatencyResult g_lr; // boot thread only
+static nv::LatencyResult g_lr; // boot thread only: copy of the render thread's newest report
 static int LatencyReport(double* sim, double* render, double* gpu, double* total, uint64_t minId = 0)
 {
     memset(&g_lr, 0, sizeof(g_lr));
     g_lr.version = nv::Ver<nv::LatencyResult>(1);
     double s = 0, r = 0, g = 0, a = 0;
     int n = 0;
-    if (g_reflexDev && nv::GetLatency(g_reflexDev, &g_lr) == 0)
+    AcquireSRWLockShared(&g_nvSnapLock);
+    bool ok = g_lrSnapOk;
+    if (ok)
+        memcpy(&g_lr, &g_lrSnap, sizeof(g_lr));
+    ReleaseSRWLockShared(&g_nvSnapLock);
+    if (ok)
         for (auto& f : g_lr.frameReport)
             if (f.frameID >= minId && f.simStartTime && f.gpuRenderEndTime > f.simStartTime &&
                 f.presentEndTime >= f.simStartTime)
@@ -2298,7 +2440,7 @@ static void SetSleepSite()
 
 static void ReflexTuneTick(bool valid, double fps) // every 2 s
 {
-    if (g_cfg.reflexSleep != 1 || g_simSrc < 0 || !g_cfg.reflex)
+    if (g_cfg.reflexSleep != 1 || g_simSrc < 0 || !g_cfg.reflex || g_reflexHold)
         g_tuneStep = -1;
     else if (!valid)
     {
@@ -2413,6 +2555,28 @@ static thread_local int t_inPresent;
 
 static void ReflexPresent(IDXGISwapChain* sc, bool before)
 {
+    if (!before)
+    {
+        double t = NowSec(); // frame time for the menu, with or without Reflex
+        if (g_lastPresentAt > 0)
+        {
+            NoteFrameTime(t - g_lastPresentAt);
+            double dt = std::min(t - g_lastPresentAt, 0.25);
+            g_presentDt = g_presentDt * 0.95 + dt * 0.05;
+            g_burstGap = std::min(std::max(g_presentDt * 0.3, 0.0003), 0.0015); // a pump loop is far tighter
+        }
+        g_lastPresentAt = t;
+        g_presentTid = GetCurrentThreadId();
+        InterlockedIncrement64(&g_presents);
+    }
+    // Reflex off: no NVAPI call at all (only once more, to switch the driver's low latency mode off
+    // after it was on).
+    bool wasOn = g_reflexApplied > 0 && (g_reflexApplied & 15) != 0;
+    if (!ReflexActive() && !(before && wasOn))
+    {
+        g_renderValid = false, g_rsPending = false;
+        return;
+    }
     if (!g_reflexDev)
     {
         ID3D11Device* d = nullptr;
@@ -2424,6 +2588,8 @@ static void ReflexPresent(IDXGISwapChain* sc, bool before)
     if (before)
     {
         ApplyReflex();
+        if (g_cfg.reflexBasic)
+            return;
         if (!g_ctxTid)
             g_ctxTid = GetCurrentThreadId();
         if (g_rsPending)
@@ -2432,19 +2598,19 @@ static void ReflexPresent(IDXGISwapChain* sc, bool before)
             Marker(nv::RENDERSUBMIT_END, g_renderId), Marker(nv::PRESENT_START, g_renderId);
         return;
     }
+    if (g_cfg.reflexBasic)
+    {
+        // Basic Reflex: the driver's low latency mode plus one Sleep per frame, right after Present on the
+        // render thread. Nothing else: no frame ids, no markers, no input hooks. Borderlands 3 with the
+        // full integration hung the GPU (DEVICE_HUNG) with render frame ids stuck (every frame marked with
+        // the same old id, no RENDERSUBMIT_START reaching the driver).
+        ReflexPoll();
+        ReflexSleep();
+        return;
+    }
     if (g_renderValid)
         Marker(nv::PRESENT_END, g_renderId);
-    double t = NowSec();
-    if (g_lastPresentAt > 0)
-    {
-        NoteFrameTime(t - g_lastPresentAt);
-        double dt = std::min(t - g_lastPresentAt, 0.25);
-        g_presentDt = g_presentDt * 0.95 + dt * 0.05;
-        g_burstGap = std::min(std::max(g_presentDt * 0.3, 0.0003), 0.0015); // a pump loop is far tighter
-    }
-    g_lastPresentAt = t;
-    g_presentTid = GetCurrentThreadId();
-    InterlockedIncrement64(&g_presents);
+    ReflexPoll();
     bool sleepHere = g_cfg.reflexSleep != 0 && !g_sleepGame;
     if (g_simSrc < 0)
         SimFrameStart(false, sleepHere); // the render thread's next frame starts here
@@ -2458,14 +2624,25 @@ typedef HRESULT(STDMETHODCALLTYPE* PFN_Present1)(IDXGISwapChain1*, UINT, UINT, c
 static PFN_Present g_origPresent;
 static PFN_Present1 g_origPresent1;
 
+static volatile HRESULT g_lastPresentHr;
+static void PresentDone(HRESULT hr) // render thread, right after the real Present
+{
+    g_lastPresentHr = hr;
+    if (hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+        hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+        CrumbDump("Present", hr);
+    else
+        Crumb(g_crCtx, kCrFrame); // the next frame starts here
+}
+
 static HRESULT STDMETHODCALLTYPE Hk_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
     bool mark = !t_inPresent++ && !(flags & DXGI_PRESENT_TEST);
     if (mark)
-        ReflexPresent(sc, true);
+        ReflexPresent(sc, true), Crumb(g_crCtx, kCrPresent);
     HRESULT hr = g_origPresent(sc, sync, flags);
     if (mark)
-        ReflexPresent(sc, false);
+        PresentDone(hr), ReflexPresent(sc, false);
     t_inPresent--;
     return hr;
 }
@@ -2475,10 +2652,10 @@ static HRESULT STDMETHODCALLTYPE Hk_Present1(IDXGISwapChain1* sc, UINT sync, UIN
 {
     bool mark = !t_inPresent++ && !(flags & DXGI_PRESENT_TEST);
     if (mark)
-        ReflexPresent(sc, true);
+        ReflexPresent(sc, true), Crumb(g_crCtx, kCrPresent);
     HRESULT hr = g_origPresent1(sc, sync, flags, pp);
     if (mark)
-        ReflexPresent(sc, false);
+        PresentDone(hr), ReflexPresent(sc, false);
     t_inPresent--;
     return hr;
 }
@@ -2711,6 +2888,8 @@ static void InstallReflexHooks(PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN createSc)
         return;
     }
     HookPresent(createSc);
+    if (g_cfg.reflexBasic)
+        return Log("Reflex: basic (one Sleep per frame after Present; no markers, no input hooks)");
     HMODULE u = GetModuleHandleW(L"user32.dll");
     Detour((void*)GetProcAddress(u, "PeekMessageW"), (void*)Hk_PeekMessageW, (void**)&g_origPeekW, "PeekMessageW");
     Detour((void*)GetProcAddress(u, "PeekMessageA"), (void*)Hk_PeekMessageA, (void**)&g_origPeekA, "PeekMessageA");
@@ -2730,7 +2909,7 @@ static void InstallReflexHooks(PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN createSc)
 static void LogReflex()
 {
     nv::SleepStatusParams rs;
-    if (!ReflexStatus(rs))
+    if (!ReflexActive() || !ReflexStatusSnap(rs))
         return;
     double sim, render, gpu, total;
     int n = LatencyReport(&sim, &render, &gpu, &total);
@@ -2741,6 +2920,18 @@ static void LogReflex()
         g_cfg.reflexSleep == 0 ? "in the driver" : g_sleepGame ? "on the game thread" : "after Present",
         rs.lowLatencyMode ? "on" : "off", rs.useGameSleep ? "yes" : "no", rs.sleepIntervalUs, rs.fsVrr, rs.cplVsyncOn,
         g_sleepN ? g_sleepMs / g_sleepN : 0.0, n, sim, render, gpu, total);
+    if (!n && g_cfg.reflexMarkers) // why no frame counted: which timestamps the driver left empty
+    {
+        int noSim = 0, noGpu = 0, noPresent = 0, noSubmit = 0;
+        uint64_t newest = 0;
+        for (auto& r : g_lr.frameReport)
+            noSim += !r.simStartTime, noGpu += !r.gpuRenderEndTime, noPresent += !r.presentEndTime,
+                noSubmit += !r.renderSubmitStartTime, newest = std::max(newest, r.frameID);
+        Log("Reflex: no complete frame in the report (snapshot %s): of 64, no sim start %d, no submit %d, no present "
+            "end %d, no GPU end %d; newest id %llu, sim id %lld, render id %llu %s",
+            g_lrSnapOk ? "ok" : "missing", noSim, noSubmit, noPresent, noGpu, (unsigned long long)newest,
+            (long long)g_simId, (unsigned long long)g_renderId, g_renderValid ? "(marked)" : "(not marked)");
+    }
     const auto& f = g_lr.frameReport[63]; // newest frame, times relative to its simulation start (ms)
     if (n && f.simStartTime)
     {
@@ -2885,7 +3076,7 @@ static bool g_menuDirty;
 static bool OnGameScaleChange(float v)
 {
     Log("r.ScreenPercentage changed by the game to %g: render resolution back to the game's setting", v);
-    g_cfg.renderScale = 0, g_menuDirty = true;
+    g_cfg.renderScale = 0, g_ui.scale = 0, g_menuDirty = true;
     char t[64];
     sprintf_s(t, "Render resolution: game setting (%.0f%%)", v);
     Toast(t);
@@ -3040,23 +3231,27 @@ static void RebuildGrid()
             char sv[40];
             const char* nm = nullptr;
             for (auto& k : kScales)
-                if (fabsf(k.scale - g_cfg.renderScale) < 0.002f)
+                if (fabsf(k.scale - g_ui.scale) < 0.002f)
                     nm = k.name;
             if (!nm)
-                sprintf_s(sv, "%d%%", (int)(g_cfg.renderScale * 100 + 0.5f)), nm = sv;
+                sprintf_s(sv, "%d%%", (int)(g_ui.scale * 100 + 0.5f)), nm = sv;
             item(3, kItemScale, "Render resolution", nm);
         }
-        item(4, kItemDlss, "DLSS", g_enabled ? "on" : "off (game TAA)");
-        item(5, kItemUpscale, "Upscaling", g_cfg.upscale ? "on (DLSS to output)" : "off (game stretches)");
-        item(6, kItemPreset, "Preset", PresetName(g_cfg.preset));
+        item(4, kItemDlss, "DLSS", g_ui.enabled ? "on" : "off (game TAA)");
+        item(5, kItemUpscale, "Upscaling", g_ui.upscale ? "on (DLSS to output)" : "off (game stretches)");
+        item(6, kItemPreset, "Preset", PresetName(g_ui.preset));
         {
             char rv[40];
             bool unavailable = g_cfg.reflex && (g_reflexApplied & 15) == g_cfg.reflex && !g_reflexActive;
-            sprintf_s(rv, "%s%s", kReflexNames[g_cfg.reflex], unavailable ? " (unavailable)" : "");
+            sprintf_s(rv, "%s%s", kReflexNames[g_ui.reflex],
+                      g_reflexHold ? " (paused for switch)" : unavailable ? " (unavailable)"
+                      : !g_ui.reflex && g_cfg.reflexMeasureOff ? " (measuring)" : "");
             item(7, kItemReflex, "NVIDIA Reflex", rv);
             const char* now = g_tuneStep >= 0 ? "testing" : g_sleepGame ? "game thread" : "render thread";
-            int m = g_cfg.reflexSleep;
-            if (m == 1)
+            int m = g_ui.reflexSleep;
+            if (g_cfg.reflexBasic)
+                sprintf_s(rv, "after Present (basic)");
+            else if (m == 1)
                 sprintf_s(rv, "auto: %s", now);
             else
                 sprintf_s(rv, "%s", m == 3 ? (g_simSrc >= 0 ? "game thread" : "game thread (not found)")
@@ -3068,10 +3263,12 @@ static void RebuildGrid()
         if (!g_cvarsResolved)
             GridPut(g, 12, 0, "Render resolution control not found:", cYellow),
                 GridPut(g, 13, 0, "using the game's Resolution Scale.", cYellow);
-        else if (g_cfg.renderScale > 0)
+        else if (g_ui.scale > 0)
             GridPut(g, 12, 0, "Set by the mod until changed in the game's menu.", cGrey);
         else
             GridPut(g, 12, 0, "Render resolution: the game's Resolution Scale.", cGrey);
+        if (g_cvarsResolved && SwitchPending())
+            GridPut(g, 13, 0, "Applying... (one change at a time, to keep the GPU safe)", cYellow);
         GridPut(g, 14, 0, g_cfg.keepOnScreen ? "Up/Down  Left/Right  Home play  Esc close" :
                                                "Up/Down select  Left/Right change  Home/Esc close", cGrey);
         cols = kMenuCols, rows = kMenuRows;
@@ -3095,22 +3292,106 @@ static void Toast(const char* t)
     RebuildGrid();
 }
 
-static void SetEnabled(bool on)
+// ---- switch failsafe: staged settings
+// The menu, the DLSS toggle key and the on/off commands only edit g_ui. StagedApply (menu thread, every
+// 15 ms) makes the real switch:
+//  - 1 s after the last change, so scrolling 100% -> 77% -> 67% is one switch, not three;
+//  - at least 3 s after the previous switch, and only while the game presents frames;
+//  - every render-target change (DLSS on/off, upscaling, render scale, preset) together, as one switch;
+//  - with Reflex held fully off (no low latency mode, sleep or markers) from 1 s before until 3 s after;
+//  - Reflex changes on their own, never in the same step as a render-target change.
+// Borderlands 3 hung the GPU (DXGI DEVICE_HUNG; breadcrumbs: the game's own work of the next frame never
+// finished) after render scale 100% -> 77% -> 67% within 2 s with Reflex on + boost, after upscaling
+// off/on/off within 1.6 s and 2.6 s after Reflex on -> off within 0.5 s.
+
+static UiSettings LiveSettings()
 {
-    // Each switch makes the game rebuild its render targets: fast repeats pile up GPU memory.
-    static double lastSwitch = -10.0;
-    if (NowSec() - lastSwitch < 1.5)
+    return {(int)g_enabled, g_cfg.upscale, g_cfg.preset, g_cfg.reflex, g_cfg.reflexSleep, g_cfg.renderScale};
+}
+static void UiSync() { g_ui = LiveSettings(), g_uiInit = true; }
+static void UiChanged()
+{
+    if (!g_uiInit)
+        UiSync();
+    g_uiChangedAt = NowSec();
+}
+static bool RtPending(const UiSettings& l)
+{
+    return g_ui.enabled != l.enabled || g_ui.upscale != l.upscale || g_ui.preset != l.preset ||
+           fabsf(g_ui.scale - l.scale) > 0.002f;
+}
+static bool ReflexPending(const UiSettings& l) { return g_ui.reflex != l.reflex || g_ui.reflexSleep != l.reflexSleep; }
+static bool SwitchPending()
+{
+    UiSettings l = LiveSettings();
+    return g_uiInit && (RtPending(l) || ReflexPending(l) || g_reflexHold);
+}
+
+static void StagedApply() // menu thread
+{
+    if (!g_uiInit)
+        UiSync();
+    double t = NowSec();
+    UiSettings l = LiveSettings();
+    bool rt = RtPending(l), rx = ReflexPending(l);
+    if (g_holdStep == 1 && !rt) // the change was taken back while Reflex was held
+        g_holdUntil = t;
+    if (g_holdStep && t >= g_holdUntil && !rt)
     {
-        Toast("DLSS: wait a moment between switches");
+        g_holdStep = 0, g_reflexHold = false;
+        Log("Switch: Reflex back to %s", kReflexNames[g_cfg.reflex]);
+    }
+    if ((!rt && !rx) || t - g_uiChangedAt < 1.0 || t - g_lastSwitchAt < 3.0 ||
+        (g_presents && t - g_lastPresentAt > 0.25)) // Present not hooked: time only
+        return;
+    if (rt)
+    {
+        if (!g_reflexHold && (g_cfg.reflex || g_cfg.reflexMeasureOff || (g_reflexApplied & 15)))
+        {
+            g_reflexHold = true, g_holdStep = 1, g_holdUntil = t + 1.0;
+            Log("Switch: Reflex held off for the switch");
+            return;
+        }
+        if (g_holdStep == 1 && t < g_holdUntil)
+            return;
+        Log("Switch: DLSS %d -> %d, upscaling %d -> %d, render scale %.3f -> %.3f, preset %d -> %d", l.enabled,
+            g_ui.enabled, l.upscale, g_ui.upscale, l.scale, g_ui.scale, l.preset, g_ui.preset);
+        if (g_ui.enabled != l.enabled || g_ui.upscale != l.upscale)
+        {
+            InterlockedExchange(&g_enabled, g_ui.enabled);
+            g_cfg.upscale = g_ui.upscale;
+            InterlockedExchange(&g_wantReset, 1);
+        }
+        if (g_ui.preset != l.preset)
+            g_cfg.preset = g_ui.preset, InterlockedExchange(&g_wantRecreate, 1);
+        g_cfg.renderScale = g_ui.scale; // ApplyCvars, next in the menu thread loop, writes the game's cvars
+        if (g_ui.enabled != l.enabled && !g_menuOpen)
+            Toast(g_ui.enabled ? "DLSS on" : "DLSS off (game TAA)");
+        g_lastSwitchAt = g_resChangedAt = t;
+        if (g_reflexHold)
+            g_holdStep = 2, g_holdUntil = t + 3.0;
         return;
     }
-    lastSwitch = g_resChangedAt = NowSec();
-    InterlockedExchange(&g_enabled, on ? 1 : 0);
-    InterlockedExchange(&g_wantReset, 1);
-    Log("DLSS %s", on ? "on" : "off (game TAA)");
+    if (g_reflexHold)
+        return; // still settling after a render-target switch
+    Log("Switch: Reflex %d -> %d, Reflex sleep %d -> %d", l.reflex, g_ui.reflex, l.reflexSleep, g_ui.reflexSleep);
+    g_cfg.reflex = g_ui.reflex;
+    if (g_ui.reflexSleep != l.reflexSleep)
+    {
+        g_cfg.reflexSleep = g_ui.reflexSleep;
+        if (g_cfg.reflexSleep == 1)
+            g_tuned = false; // auto: compare again
+        SetSleepSite();
+    }
+    g_lastSwitchAt = t;
+}
+
+static void SetEnabled(bool on) // staged: StagedApply switches
+{
+    UiChanged();
+    g_ui.enabled = on;
+    Log("DLSS %s requested", on ? "on" : "off (game TAA)");
     Beep(on ? 880 : 440, 80);
-    if (!g_menuOpen)
-        Toast(on ? "DLSS on" : "DLSS off (game TAA)");
 }
 
 // While the menu is open, keyboard (and raw input) messages to the game window are swallowed.
@@ -3149,23 +3430,27 @@ static void SubclassGameWindow()
     Log("Menu: game window %p subclassed for input while the menu is open", h);
 }
 
-static void SaveMenuSettings()
+static void SaveMenuSettings() // the values chosen in the menu (applied or still staged)
 {
+    if (!g_uiInit)
+        UiSync();
+    UiSettings u = g_ui;
     wchar_t v[16];
-    WritePrivateProfileStringW(L"DLSS", L"Enabled", g_enabled ? L"1" : L"0", g_iniPath);
-    WritePrivateProfileStringW(L"DLSS", L"Upscale", g_cfg.upscale ? L"1" : L"0", g_iniPath);
-    swprintf_s(v, L"%.3f", g_cfg.renderScale);
+    WritePrivateProfileStringW(L"DLSS", L"Enabled", u.enabled ? L"1" : L"0", g_iniPath);
+    WritePrivateProfileStringW(L"DLSS", L"Upscale", u.upscale ? L"1" : L"0", g_iniPath);
+    swprintf_s(v, L"%.3f", u.scale);
     WritePrivateProfileStringW(L"DLSS", L"RenderScale", v, g_iniPath);
-    swprintf_s(v, L"%d", g_cfg.preset);
+    swprintf_s(v, L"%d", u.preset);
     WritePrivateProfileStringW(L"DLSS", L"Preset", v, g_iniPath);
     WritePrivateProfileStringW(L"DLSS", L"KeepOnScreen", g_cfg.keepOnScreen ? L"1" : L"0", g_iniPath);
-    swprintf_s(v, L"%d", g_cfg.reflex);
+    swprintf_s(v, L"%d", u.reflex);
     WritePrivateProfileStringW(L"DLSS", L"Reflex", v, g_iniPath);
-    swprintf_s(v, L"%d", g_cfg.reflexSleep);
-    WritePrivateProfileStringW(L"DLSS", L"ReflexSleep", v, g_iniPath);
+    swprintf_s(v, L"%d", u.reflexSleep);
+    if (!g_cfg.reflexBasic) // basic forces render thread; keep the user's choice for ReflexBasic=0
+        WritePrivateProfileStringW(L"DLSS", L"ReflexSleep", v, g_iniPath);
     g_menuDirty = false;
     Log("Menu: settings saved (DLSS %d, upscale %d, render scale %.3f, preset %d, reflex %d, reflex sleep %d)",
-        (int)g_enabled, g_cfg.upscale, g_cfg.renderScale, g_cfg.preset, g_cfg.reflex, g_cfg.reflexSleep);
+        u.enabled, u.upscale, u.scale, u.preset, u.reflex, u.reflexSleep);
 }
 
 static bool GameHasFocus()
@@ -3203,7 +3488,7 @@ static void MenuTick()
         changed = true;
     }
     if (!g_menuOpen && g_cfg.toggleKey && pressed(g_cfg.toggleKey))
-        SetEnabled(!g_enabled);
+        UiChanged(), SetEnabled(!g_ui.enabled);
     if (g_menuOpen && NowSec() - g_menuDrawnAt > kMenuUnseenSec)
         CloseMenu("not on screen"), changed = true;
     if (g_menuOpen && NowSec() - g_menuInputAt > kMenuIdleSec)
@@ -3227,47 +3512,49 @@ static void MenuTick()
             {
             case kItemScale:
             {
+                UiChanged();
                 int n = (int)(sizeof(kScales) / sizeof(kScales[0])), i = 0;
-                while (i < n && fabsf(kScales[i].scale - g_cfg.renderScale) > 0.002f)
+                while (i < n && fabsf(kScales[i].scale - g_ui.scale) > 0.002f)
                     i++;
                 i = i >= n ? 0 : (i + (dir ? dir : 1) + n) % n;
-                g_cfg.renderScale = kScales[i].scale, g_menuDirty = true;
+                g_ui.scale = kScales[i].scale, g_menuDirty = true;
                 Log("Menu: render scale %s", kScales[i].name);
                 break;
             }
             case kItemDlss:
-                SetEnabled(!g_enabled), g_menuDirty = true;
+                UiChanged(), SetEnabled(!g_ui.enabled), g_menuDirty = true;
                 break;
             case kItemUpscale:
-                g_cfg.upscale = !g_cfg.upscale, g_menuDirty = true;
-                InterlockedExchange(&g_wantReset, 1);
-                Log("Menu: upscaling %s", g_cfg.upscale ? "on" : "off");
+                UiChanged();
+                g_ui.upscale = !g_ui.upscale, g_menuDirty = true;
+                Log("Menu: upscaling %s", g_ui.upscale ? "on" : "off");
                 break;
             case kItemPreset:
             {
+                UiChanged();
                 int n = (int)(sizeof(kPresets) / sizeof(kPresets[0])), i = 0;
-                while (i < n && kPresets[i].value != g_cfg.preset)
+                while (i < n && kPresets[i].value != g_ui.preset)
                     i++;
                 i = i >= n ? 0 : (i + (dir ? dir : 1) + n) % n;
-                g_cfg.preset = kPresets[i].value, g_menuDirty = true;
-                InterlockedExchange(&g_wantRecreate, 1);
+                g_ui.preset = kPresets[i].value, g_menuDirty = true;
                 Log("Menu: preset %s", kPresets[i].name);
                 break;
             }
             case kItemReflex:
-                g_cfg.reflex = (g_cfg.reflex + (dir ? dir : 1) + 3) % 3, g_menuDirty = true;
-                Log("Menu: Reflex %s", kReflexNames[g_cfg.reflex]);
+                UiChanged();
+                g_ui.reflex = (g_ui.reflex + (dir ? dir : 1) + 3) % 3, g_menuDirty = true;
+                Log("Menu: Reflex %s", kReflexNames[g_ui.reflex]);
                 break;
             case kItemReflexSleep:
             {
+                if (g_cfg.reflexBasic)
+                    break; // fixed: basic Reflex sleeps after Present
+                UiChanged();
                 int i = 0;
-                while (i < 3 && kSleepOrder[i] != g_cfg.reflexSleep)
+                while (i < 3 && kSleepOrder[i] != g_ui.reflexSleep)
                     i++;
-                g_cfg.reflexSleep = kSleepOrder[(i + (dir ? dir : 1) + 4) % 4], g_menuDirty = true;
-                if (g_cfg.reflexSleep == 1)
-                    g_tuned = false; // auto: compare again
-                SetSleepSite();
-                Log("Menu: Reflex sleep %d (1 auto, 3 game thread, 2 render thread, 0 driver)", g_cfg.reflexSleep);
+                g_ui.reflexSleep = kSleepOrder[(i + (dir ? dir : 1) + 4) % 4], g_menuDirty = true;
+                Log("Menu: Reflex sleep %d (1 auto, 3 game thread, 2 render thread, 0 driver)", g_ui.reflexSleep);
                 break;
             }
             case kItemPin:
@@ -3368,6 +3655,7 @@ static void DrawOverlay(ID3D11DeviceContext* c)
     bool srgb = rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     bool hdr = rd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     ID3DDeviceContextState* gameState = nullptr;
+    Crumb(c, kCrOverlay);
     c1->SwapDeviceContextState(ovState, &gameState);
     int cols, rows;
     D3D11_MAPPED_SUBRESOURCE m;
@@ -3410,6 +3698,7 @@ static void DrawOverlay(ID3D11DeviceContext* c)
         c->OMSetRenderTargets(1, &rtv, nullptr);
         c->RSSetViewports(1, &vp);
         c->Draw(3, 0);
+        Crumb(c, kCrOverlayDone);
         if (g_menuOpen)
             g_menuDrawnAt = NowSec();
     }
@@ -3428,8 +3717,44 @@ static DWORD WINAPI MenuThread(LPVOID)
     {
         Sleep(15);
         MenuTick();
+        StagedApply();
         ApplyCvars();
     }
+}
+
+static volatile LONG g_crDumpedFlag;
+static void CrumbDump(const char* via, HRESULT hr)
+{
+    if (InterlockedExchange(&g_crDumpedFlag, 1))
+        return;
+    HRESULT reason = g_crDev ? g_crDev->GetDeviceRemovedReason() : S_OK;
+    double now = NowSec();
+    Log("GPU LOST (seen by %s, %08lX; removed reason %08lX). GPU breadcrumbs, oldest frame first "
+        "(first stage not done = where the GPU stopped):", via, (unsigned long)hr, (unsigned long)reason);
+    for (int k = 7; k >= 0; k--)
+    {
+        const CrumbFrame& f = g_cr[(g_crFrame - k) & 7];
+        if (!f.frame || f.frame + 7 < g_crFrame)
+            continue;
+        char line[768];
+        int n = sprintf_s(line, "  frame %llu:", (unsigned long long)f.frame);
+        for (int s = 0; s < kCrCount && n < (int)sizeof(line) - 80; s++)
+            if (f.issued[s])
+                n += sprintf_s(line + n, sizeof(line) - n, " %s %s (%.3f s ago);", kCrNames[s],
+                               f.done[s] ? "done" : "NOT DONE", now - f.t[s]);
+        Log("%s", line);
+    }
+    Log("At loss: last Present %.3f s ago (hr %08lX), DLSS %s, menu %s, Reflex %d (applied %d, markers %d, sleep site %d, "
+        "sleeping %s, frame start %s), last Reflex sleep %.2f ms %.3f s ago, longest %.2f ms",
+        now - g_lastPresentAt, (unsigned long)g_lastPresentHr, g_enabled ? "on" : "off",
+        g_menuOpen ? "open" : g_menuPinned ? "pinned" : "closed", g_cfg.reflex, g_reflexApplied & 15, g_cfg.reflexMarkers,
+        g_cfg.reflexSleep, g_cfg.reflexSleep == 0 ? "in the driver" : g_sleepGame ? "on the game thread" : "after Present",
+        g_simSrc >= 0 ? kSrcNames[g_simSrc] : "render thread", (double)g_lastSleepMs,
+        g_lastSleepAt > 0 ? now - g_lastSleepAt : -1.0, (double)g_maxSleepMs);
+    DXGI_QUERY_VIDEO_MEMORY_INFO vm = {};
+    if (g_adapter3 && SUCCEEDED(g_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vm)))
+        Log("At loss: VRAM %llu MB used of %llu MB budget", (unsigned long long)(vm.CurrentUsage >> 20),
+            (unsigned long long)(vm.Budget >> 20));
 }
 
 static void LogStatus(const char* why)
@@ -3451,7 +3776,28 @@ static void LogStatus(const char* why)
     LogReflex();
 }
 
+static void RunCommandNow(const char* line);
 static void RunCommand(const char* line)
+{
+    if (!g_uiInit)
+        UiSync();
+    UiSettings a = LiveSettings();
+    RunCommandNow(line);
+    UiSettings l = LiveSettings(); // commands that set g_cfg directly (reflex, preset, reload): menu follows
+    if (l.enabled != a.enabled)
+        g_ui.enabled = l.enabled;
+    if (l.upscale != a.upscale)
+        g_ui.upscale = l.upscale;
+    if (l.preset != a.preset)
+        g_ui.preset = l.preset;
+    if (l.reflex != a.reflex)
+        g_ui.reflex = l.reflex;
+    if (l.reflexSleep != a.reflexSleep)
+        g_ui.reflexSleep = l.reflexSleep;
+    if (l.scale != a.scale)
+        g_ui.scale = l.scale;
+}
+static void RunCommandNow(const char* line)
 {
     Log("Command: %s", line);
     if (!_stricmp(line, "on"))
@@ -3459,7 +3805,7 @@ static void RunCommand(const char* line)
     else if (!_stricmp(line, "off"))
         SetEnabled(false);
     else if (!_stricmp(line, "toggle"))
-        SetEnabled(!g_enabled);
+        UiChanged(), SetEnabled(!g_ui.enabled);
     else if (!_stricmp(line, "reload"))
     {
         LoadConfig(false);
@@ -3495,24 +3841,33 @@ static void RunCommand(const char* line)
         SetSleepSite();
         Log("Reflex: sleep site %d (1 auto, 2 after Present, 3 game thread, 0 driver only)", g_cfg.reflexSleep);
     }
+    else if (!_strnicmp(line, "reflexmarkers ", 14))
+    {
+        g_cfg.reflexMarkers = atoi(line + 14) != 0;
+        Log("Reflex: latency markers %s", g_cfg.reflexMarkers ? "on" : "off");
+    }
+    else if (!_stricmp(line, "crumbs"))
+        CrumbDump("command (test, device not lost)", S_OK), InterlockedExchange(&g_crDumpedFlag, 0);
     else if (!_stricmp(line, "reflextune"))
         g_tuned = false, Log("Reflex: sleep sites will be compared again");
     else if (!_strnicmp(line, "upscale ", 8))
     {
-        g_cfg.upscale = atoi(line + 8) != 0;
-        Log("Upscaling %s", g_cfg.upscale ? "on" : "off");
+        UiChanged();
+        g_ui.upscale = atoi(line + 8) != 0;
+        Log("Upscaling %s requested", g_ui.upscale ? "on" : "off");
     }
     else if (!_strnicmp(line, "scale ", 6))
     {
         float v = (float)atof(line + 6);
-        g_cfg.renderScale = v > 1.5f ? v / 100.0f : v; // "scale 67" or "scale 0.67"; 0 = game setting
-        if (g_cfg.renderScale != 0 && (g_cfg.renderScale < 0.3f || g_cfg.renderScale > 1.0f))
-            g_cfg.renderScale = 0;
-        Log("Render scale %s %.3f", g_cfg.renderScale > 0 ? "set to" : "back to the game setting", g_cfg.renderScale);
+        UiChanged();
+        g_ui.scale = v > 1.5f ? v / 100.0f : v; // "scale 67" or "scale 0.67"; 0 = game setting
+        if (g_ui.scale != 0 && (g_ui.scale < 0.3f || g_ui.scale > 1.0f))
+            g_ui.scale = 0;
+        Log("Render scale %s %.3f (staged)", g_ui.scale > 0 ? "set to" : "back to the game setting", g_ui.scale);
     }
     else
         Log("Unknown command (on, off, toggle, reload, reset, recreate, diag, status, menu, passlog, upscale 0|1, "
-            "scale <percent|0>, reflex 0-2, reflexsleep 0-3, reflextune)");
+            "scale <percent|0>, reflex 0-2, reflexsleep 0-3, reflexmarkers 0|1, reflextune)");
 }
 
 static void PollCommandFile()
@@ -3551,20 +3906,25 @@ static DWORD WINAPI BootThread(LPVOID)
         double t = NowSec();
         if (t - lastCmd >= 0.25)
             lastCmd = t, PollCommandFile();
+        if (t - lastLat >= 0.5 && !ReflexActive())
+            lastLat = t, g_latNow = 0;
         if (t - lastLat >= 0.5)
         {
             lastLat = t;
             double lat = 0;
             g_latNow = LatencyReport(nullptr, nullptr, nullptr, &lat) >= 8 ? (float)lat : 0.0f;
-            nv::SleepStatusParams rs;
-            if (ReflexStatus(rs))
-                InterlockedExchange(&g_reflexActive, rs.lowLatencyMode); // the driver takes a moment to report it
+        }
+        if (g_crDev && !g_crDumpedFlag)
+        {
+            HRESULT why = g_crDev->GetDeviceRemovedReason(); // free-threaded
+            if (FAILED(why))
+                CrumbDump("device check", why);
         }
         if (t - lastReflex >= 2.0)
         {
             lastReflex = t;
-            HookXInput();
-            EvaluateFrameSources();
+            if (!g_cfg.reflexBasic)
+                HookXInput(), EvaluateFrameSources();
         }
         if (g_cfg.statsEverySec > 0 && t - lastStats >= g_cfg.statsEverySec)
             lastStats = t, LogStatus("periodic");
