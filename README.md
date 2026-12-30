@@ -1,31 +1,6 @@
 # Borderlands 3 DLSS
 
-Adds NVIDIA DLSS, DLAA and NVIDIA Reflex to Borderlands 3. The mod swaps out the game's own
-anti-aliasing (TAA) for DLSS, so you get a sharper, cleaner image and can lower the render resolution
-for more FPS. Reflex cuts the delay between your input and the picture on screen. Everything else,
-like the HUD, menus and effects, looks the same as before.
-
-## Features
-
-- DLSS upscaling and DLAA (DLSS at full resolution, for the best image)
-- DLSS presets F, J, K, L and M
-- NVIDIA Reflex Low Latency (off, on, on + boost).
-  Off by default: switch it on in the Home menu (or `Reflex=1` in `BL3DLSS.ini`).
-  Full Reflex with latency markers and the driver's latency report (Input->GPU in the menu). If the
-  markers go wrong in play, the mod switches to basic Reflex (`ReflexBasic=1`: one wait per frame after
-  the frame is shown, nothing else hooked) for the session. Measured: DLAA 38-39 ms -> 25-27 ms; see
-  [docs/REFLEX_REPORT.md](docs/REFLEX_REPORT.md).
-- Render resolution from 100% down to 33%, or keep using the game's own Resolution Scale
-- In-game menu on the Home key, with FPS, frame time and Reflex latency (input to GPU done)
-- F10 to flip between DLSS and the game's own TAA and compare
-- Optional small status box that stays on screen while you play
-- If you change Resolution Scale in the game's settings, the mod goes along with it
-- A log file with your FPS, video memory use and Reflex latency
-
-<p align="center">
-  <img src="docs/images/menu.png" width="800" alt="The mod menu in game, opened with the Home key" /><br />
-  <em>Press <b>Home</b> in gameplay to open the mod menu: DLSS mode and FPS, frame time and Reflex latency, then the settings.</em>
-</p>
+**NVIDIA DLSS, DLAA and NVIDIA Reflex for Borderlands 3 (DirectX 11).** By **mirb-404**.
 
 <p align="center">
   <img src="https://img.shields.io/badge/NVIDIA-DLSS-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="NVIDIA DLSS" />
@@ -34,6 +9,74 @@ like the HUD, menus and effects, looks the same as before.
 </p>
 
 <img width="2560" height="1440" alt="BL3Wide_2560x1440-2560x1440-462318f36bee20de4412e111ef72dc62" src="https://github.com/user-attachments/assets/c519e4cd-fbf2-4cb0-8cf1-aef3f717b33c" />
+
+Borderlands 3 only comes with its own anti-aliasing (TAA), which can look soft and smeary in motion.
+This mod swaps it for NVIDIA DLSS. You can run the game at a lower resolution and let DLSS bring it
+back up to your screen for more FPS, or keep full resolution and use DLAA for the cleanest picture.
+NVIDIA Reflex is built in too, so the game reacts faster to your mouse when your graphics card is
+working hard. The HUD, menus and effects stay exactly as the game draws them.
+
+## Features
+
+- **DLSS and DLAA** in place of the game's TAA, with presets F, J, K, L and M.
+- **Render resolution** from 100% down to 33%, picked in the mod's menu (or keep the game's own
+  Resolution Scale; the mod follows it).
+- **NVIDIA Reflex** (off / on / on + boost). Off by default; switch it on in the menu. In our tests it
+  cut the input delay at DLAA from 38-39 ms to 25-27 ms
+  ([full report](docs/REFLEX_REPORT.md)).
+- **An in-game menu** on the **Home** key with live FPS, frame time and input delay, so you can compare
+  settings on the spot.
+- **F10** flips between DLSS and the game's own TAA, to see the difference.
+- An optional small status box that stays on screen while you play, and a log with your FPS, video
+  memory use and Reflex numbers.
+
+## The in-game menu
+
+<p align="center">
+  <img src="docs/images/menu.png" width="800" alt="The mod menu in game, opened with the Home key" /><br />
+  <em>Press <b>Home</b> during gameplay to open the menu.</em>
+</p>
+
+The top lines show what DLSS is doing right now (render size, output size, mode and FPS), your frame
+time and the input delay Reflex measures. Below that are the settings: render resolution, DLSS on/off,
+upscaling, preset, NVIDIA Reflex, Reflex sleep (leave it on auto), keep status on, and Save.
+
+| Key | Action |
+|---|---|
+| Home | Open or close the menu (with "Keep status on", it switches between the menu and the small status box) |
+| Up / Down | Select an item |
+| Left / Right | Change the setting |
+| Enter | Save your settings |
+| Esc | Close the menu |
+| F10 | DLSS on/off (applies after about a second) |
+
+While the menu is open your keys only steer the menu, not the game. It closes by itself during
+loading screens and pause menus, or after a minute without a key press.
+
+Changes apply about a second after your last key press, one at a time, and the menu shows
+"Applying..." until they are in. Switching settings too quickly in a row could hang the graphics
+card on the test laptop, so the mod spaces them out.
+
+### DLSS and Upscaling: what each switch does
+
+They are two different switches:
+
+- **DLSS** decides who does the anti-aliasing: DLSS (on) or the game's own TAA (off).
+- **Upscaling** decides who brings the render resolution up to your screen resolution: DLSS (on) or
+  the game (off, "game stretches").
+
+| DLSS | Upscaling | Render resolution | Result |
+|---|---|---|---|
+| on | on | below 100% | DLSS Super Resolution: renders smaller, DLSS outputs full resolution. Best for frame rate |
+| on | any | 100% | **DLAA**: no upscaling, DLSS only cleans and sharpens the full-resolution image. Best image |
+| on | off | below 100% | DLSS anti-aliasing at the lower resolution, then the game's own stretch: softer, rarely useful |
+| off | any | any | The game's own TAA (as without the mod) |
+
+**Want no upscaling, just a sharper image than the game's TAA?** Set Render resolution to
+**100% DLAA**. Turning Upscaling off at a lower resolution does not do that: the image is still
+rendered smaller, only stretched by the game instead of DLSS. DLAA costs more GPU time than the
+game's TAA (on a laptop RTX 3050 Ti at 2560x1440: about 54 FPS in Borderlands 3, against 60 FPS
+at 67%).
 
 ## Requirements
 
@@ -57,48 +100,6 @@ Uninstall: delete `xinput1_3.dll`, `BL3DLSS.ini` and the `BL3DLSS` folder.
 
 > Play offline or in private co-op with this mod. Any mod that loads into the game can be a risk online.
 
-## Controls
-
-| Key | Action |
-|---|---|
-| Home | Open or close the menu (with "Keep status on", it switches between the menu and the small status box) |
-| Up / Down | Select an item |
-| Left / Right | Change the setting |
-| Enter | Save your settings |
-| Esc | Close the menu |
-| F10 | DLSS on/off (applies after about a second) |
-
-Menu items: Render resolution, DLSS, Upscaling, Preset, NVIDIA Reflex (off / on / on + boost),
-Reflex sleep (auto / game thread / render thread / driver; leave it on auto), Keep status on, Save.
-
-### DLSS and Upscaling: what each switch does
-
-They are two different switches:
-
-- **DLSS** decides who does the anti-aliasing: DLSS (on) or the game's own TAA (off).
-- **Upscaling** decides who brings the render resolution up to your screen resolution: DLSS (on) or
-  the game (off, "game stretches").
-
-| DLSS | Upscaling | Render resolution | Result |
-|---|---|---|---|
-| on | on | below 100% | DLSS Super Resolution: renders smaller, DLSS outputs full resolution. Best for frame rate |
-| on | any | 100% | **DLAA**: no upscaling, DLSS only cleans and sharpens the full-resolution image. Best image |
-| on | off | below 100% | DLSS anti-aliasing at the lower resolution, then the game's own stretch: softer, rarely useful |
-| off | any | any | The game's own TAA (as without the mod) |
-
-**Want no upscaling, just a sharper image than the game's TAA?** Set Render resolution to
-**100% DLAA**. Turning Upscaling off at a lower resolution does not do that: the image is still
-rendered smaller, only stretched by the game instead of DLSS. DLAA costs more GPU time than the
-game's TAA (on a laptop RTX 3050 Ti at 2560x1440: about 54 FPS in Borderlands 3, against 60 FPS
-at 67%).
-
-Changes apply about 1 s after your last key press, one switch at a time (at least 3 s apart), and
-Reflex pauses briefly around a resolution or DLSS change. The menu shows "Applying..." until then.
-Quick switches back to back hung the GPU on a laptop RTX 3050 Ti; this keeps them apart.
-
-While the menu is open, your keys only control the menu, not the game. It closes by itself during
-loading screens and pause menus, or if you leave it alone for a minute.
-
 ## Performance notes
 
 Rough numbers from an RTX 3050 Ti laptop (4 GB) at 1440p in the open world, preset K:
@@ -114,11 +115,10 @@ Presets K, L and M look the best but are the heaviest. Preset F is lighter and a
 cards. On cards with 4 GB of video memory, set Texture Streaming to Low: it frees up memory and the
 game looks the same. The log (`BL3DLSS\BL3DLSS.log`) writes your FPS and video memory use every 10 seconds.
 
-Reflex helps most when the graphics card is the limit (GPU usage near 100%). In a test program that
-loads the GPU like a game (36 ms per frame), the delay from input to the finished frame went from
-86-134 ms (Reflex waiting after Present) to 49-51 ms (Reflex waiting on the game thread, which the
-mod picks by itself on "auto"). It has not been measured in Borderlands 3 yet; the menu shows the
-live value as `Input->GPU`.
+Reflex helps when the graphics card is the limit (FPS below your cap). Measured in Borderlands 3 on
+the laptop above: at DLAA the input delay dropped from 37.9-39.1 ms to 25.1-27.6 ms with Reflex on;
+at Quality and Balanced, where the game holds its 60 FPS cap, it made no difference. Boost added
+nothing over plain on. Full numbers: [docs/REFLEX_REPORT.md](docs/REFLEX_REPORT.md).
 
 ## Troubleshooting
 
