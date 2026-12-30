@@ -10,3 +10,4 @@ nvngx_dlss.dll
 *.raw
 *.dmp
 release/
+testhost/run_reflex/

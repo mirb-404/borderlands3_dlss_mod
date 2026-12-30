@@ -23,8 +23,10 @@ fxc /nologo /T cs_5_0 /E main /O3 /Vn g_finishCode /Fh build\finish_cs.h src\fin
 fxc /nologo /T vs_5_0 /E vs /O3 /Vn g_overlayVs /Fh build\overlay_vs.h src\overlay.hlsl >nul || exit /b 1
 fxc /nologo /T ps_5_0 /E ps /O3 /Vn g_overlayPs /Fh build\overlay_ps.h src\overlay.hlsl >nul || exit /b 1
 ml64 /nologo /c /Fobuild\thunks.obj src\thunks.asm >nul || exit /b 1
+cl /nologo /c /O2 /MT /W0 /GS- /Fobuild\ src\minhook\src\buffer.c src\minhook\src\hook.c src\minhook\src\trampoline.c src\minhook\src\hde\hde64.c >nul || exit /b 1
 cl /nologo /c /O2 /MT /EHsc /std:c++17 /W3 /GS- /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /I"%DLSS_SDK%\include" /Ibuild /Fobuild\dlssmod.obj src\dlssmod.cpp || exit /b 1
+set MINHOOK=build\buffer.obj build\hook.obj build\trampoline.obj build\hde64.obj
 set LIBS=kernel32.lib user32.lib dxguid.lib d3d11.lib advapi32.lib "%DLSS_SDK%\lib\Windows_x86_64\x64\nvsdk_ngx_s.lib"
-link /nologo /DLL /OUT:out\xinput1_3.dll /DEF:src\xinput1_3.def /IMPLIB:build\xinput1_3.lib build\dlssmod.obj build\thunks.obj %LIBS% || exit /b 1
+link /nologo /DLL /OUT:out\xinput1_3.dll /DEF:src\xinput1_3.def /IMPLIB:build\xinput1_3.lib build\dlssmod.obj build\thunks.obj %MINHOOK% %LIBS% || exit /b 1
 copy /y config\BL3DLSS.ini out\ >nul
 echo Built out\xinput1_3.dll

@@ -1,19 +1,27 @@
 # Borderlands 3 DLSS
 
-Adds NVIDIA DLSS and DLAA to Borderlands 3. The mod swaps out the game's own anti-aliasing (TAA) for
-DLSS, so you get a sharper, cleaner image and can lower the render resolution for more FPS. Everything
-else, like the HUD, menus and effects, looks the same as before.
+Adds NVIDIA DLSS, DLAA and NVIDIA Reflex to Borderlands 3. The mod swaps out the game's own
+anti-aliasing (TAA) for DLSS, so you get a sharper, cleaner image and can lower the render resolution
+for more FPS. Reflex cuts the delay between your input and the picture on screen. Everything else,
+like the HUD, menus and effects, looks the same as before.
 
 ## Features
 
 - DLSS upscaling and DLAA (DLSS at full resolution, for the best image)
 - DLSS presets F, J, K, L and M
+- NVIDIA Reflex Low Latency (off, on, on + boost), added the way games with built-in Reflex do it
 - Render resolution from 100% down to 33%, or keep using the game's own Resolution Scale
-- In-game menu on the Home key, with an FPS counter
+- In-game menu on the Home key, with FPS, frame time and Reflex latency (input to GPU done)
 - F10 to flip between DLSS and the game's own TAA and compare
 - Optional small status box that stays on screen while you play
 - If you change Resolution Scale in the game's settings, the mod goes along with it
-- A log file with your FPS and video memory use
+- A log file with your FPS, video memory use and Reflex latency
+
+<p align="center">
+  <img src="https://img.shields.io/badge/NVIDIA-DLSS-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="NVIDIA DLSS" />
+  <img src="https://img.shields.io/badge/NVIDIA-DLAA-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="NVIDIA DLAA" />
+  <img src="https://img.shields.io/badge/NVIDIA-Reflex-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="NVIDIA Reflex" />
+</p>
 
 <img width="2560" height="1440" alt="BL3Wide_2560x1440-2560x1440-462318f36bee20de4412e111ef72dc62" src="https://github.com/user-attachments/assets/c519e4cd-fbf2-4cb0-8cf1-aef3f717b33c" />
 
@@ -28,7 +36,7 @@ else, like the HUD, menus and effects, looks the same as before.
 
 ## Install
 
-1. Download `BL3DLSS-v0.3.0.zip` from the releases and unpack it.
+1. Download `BL3DLSS-v0.4.0.zip` from the releases and unpack it.
 2. Copy `xinput1_3.dll` and `BL3DLSS.ini` next to `Borderlands3.exe`
    (`<game folder>\OakGame\Binaries\Win64`).
 3. Copy `nvngx_dlss.dll` into the same folder (required).
@@ -50,6 +58,9 @@ Uninstall: delete `xinput1_3.dll`, `BL3DLSS.ini` and the `BL3DLSS` folder.
 | Esc | Close the menu |
 | F10 | DLSS on/off (wait a second or two between presses) |
 
+Menu items: Render resolution, DLSS, Upscaling, Preset, NVIDIA Reflex (off / on / on + boost),
+Reflex sleep (auto / game thread / render thread / driver; leave it on auto), Keep status on, Save.
+
 While the menu is open, your keys only control the menu, not the game. It closes by itself during
 loading screens and pause menus, or if you leave it alone for a minute.
 
@@ -68,6 +79,12 @@ Presets K, L and M look the best but are the heaviest. Preset F is lighter and a
 cards. On cards with 4 GB of video memory, set Texture Streaming to Low: it frees up memory and the
 game looks the same. The log (`BL3DLSS\BL3DLSS.log`) writes your FPS and video memory use every 10 seconds.
 
+Reflex helps most when the graphics card is the limit (GPU usage near 100%). In a test program that
+loads the GPU like a game (36 ms per frame), the delay from input to the finished frame went from
+86-134 ms (Reflex waiting after Present) to 49-51 ms (Reflex waiting on the game thread, which the
+mod picks by itself on "auto"). It has not been measured in Borderlands 3 yet; the menu shows the
+live value as `Input->GPU`.
+
 ## Troubleshooting
 
 - **Nothing happens, no menu:** the game is on DirectX 12 or Anti-Aliasing isn't set to TAA. Switch to
@@ -76,6 +93,10 @@ game looks the same. The log (`BL3DLSS\BL3DLSS.log`) writes your FPS and video m
 - **Menu says "Render resolution control not found":** probably a game update. The mod then just uses
   the game's own Resolution Scale.
 - **Game crashes on a 4 GB card:** use preset K or F and set Texture Streaming to Low.
+- **Menu says Reflex "(unavailable)":** the driver did not turn low latency mode on. Update the
+  driver and check the log for the `Reflex:` lines.
+- **Crash at start after updating to 0.4.0:** set `Reflex=0` and `ReflexSleep=0` in `BL3DLSS.ini`.
+  That skips every Reflex hook, and the mod works as 0.3.0 did.
 
 ## How it works
 
@@ -87,9 +108,13 @@ game looks the same. The log (`BL3DLSS\BL3DLSS.log`) writes your FPS and video m
    your screen resolution.
 4. If anything looks unexpected, the mod lets the game's own anti-aliasing run for that frame, so
    the game never breaks.
+5. For Reflex, the mod finds where the game starts each frame (where it reads your input) and asks
+   the NVIDIA driver to wait there, so input is read as late as possible. It also sends the driver
+   the same timing markers a game with built-in Reflex sends.
 
 The code is in `mod/src/dlssmod.cpp`. `testhost/` is a small test program that runs the mod without the
-game, and `probe/` is the tool used while making the mod. You don't need either to play.
+game, and `probe/` is the tool used while making the mod. `testhost/host_reflex.cpp`
+(`testhost\build_reflex.bat`) is a small fake game for testing Reflex. You don't need either to play.
 
 ## Build
 
@@ -110,4 +135,9 @@ MIT, see [LICENSE](LICENSE).
 - [NFS Heat DLSS](https://github.com/mirb-404/nfsheat_dlssmod): the earlier mod this one is based on.
 - [NVIDIA DLSS](https://github.com/NVIDIA/DLSS): no NVIDIA files are included; `nvngx_dlss.dll`
   comes from the DLSS SDK.
+- [NVIDIA NVAPI](https://github.com/NVIDIA/nvapi) (MIT): Reflex structure layouts and interface IDs.
+  NVAPI itself comes with the NVIDIA driver (`nvapi64.dll`).
+- [MinHook](https://github.com/TsudaKageyu/minhook) by Tsuda Kageyu (BSD 2-clause): code hooks for
+  Reflex. Its license is in `mod/src/minhook/LICENSE.txt` and in the release zip.
+- The dlss-creator skill (mirb-404): the Reflex code, shared with the NFS Heat DLSS mod.
 - DejaVu Sans Mono (Bitstream Vera license): the menu font.
