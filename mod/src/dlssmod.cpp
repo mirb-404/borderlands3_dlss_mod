@@ -2217,10 +2217,28 @@ static void ReflexSetDevice(ID3D11Device* d)
 static volatile bool g_reflexHold; // set by StagedApply around a render-target switch: Reflex fully off
 static bool ReflexActive() { return !g_reflexHold && (g_cfg.reflex != 0 || g_cfg.reflexMeasureOff != 0); }
 
+// Marker guard: per marker type, frame ids only go up. A repeated or older id is dropped and counted;
+// the watchdog in ReflexPoll falls back to basic Reflex when that happens often. Borderlands 3 hung the
+// GPU after the render thread sent RENDERSUBMIT_END / PRESENT_* for the same old id every frame.
+static uint64_t g_mkLast[7];
+static volatile LONG g_mkBad;
+static volatile bool g_wantBasic;   // watchdog -> render thread: switch to basic Reflex
+static const char* g_wantBasicWhy;
+static volatile double g_reflexOnAt; // when low latency mode was last switched on
+
 static void Marker(int type, uint64_t frame)
 {
-    if (!g_cfg.reflexMarkers || g_reflexHold)
+    if (!g_cfg.reflexMarkers || g_reflexHold || g_cfg.reflexBasic)
         return;
+    if (type >= 0 && type < 7)
+    {
+        if (frame <= g_mkLast[type])
+        {
+            InterlockedIncrement(&g_mkBad);
+            return;
+        }
+        g_mkLast[type] = frame;
+    }
     nv::MarkerParams p = {};
     p.version = nv::Ver<nv::MarkerParams>(1);
     p.frameID = frame;
@@ -2261,6 +2279,23 @@ static void ReflexPoll() // render thread, after Present
         memcpy(&g_lrSnap, &g_lrPoll, sizeof(g_lrSnap));
     g_lrSnapOk = lok;
     ReleaseSRWLockExclusive(&g_nvSnapLock);
+    // Watchdog (full integration only): the driver's report must fill with complete frames and the
+    // marker guard must stay quiet; otherwise basic Reflex for the rest of the session.
+    static int empty;
+    LONG bad = InterlockedExchange(&g_mkBad, 0);
+    if (g_cfg.reflexBasic || !g_cfg.reflex || g_reflexHold || t - g_reflexOnAt < 10.0)
+        empty = 0;
+    else if (lok)
+    {
+        int full = 0;
+        for (auto& f : g_lrPoll.frameReport)
+            full += f.simStartTime && f.renderSubmitStartTime && f.presentEndTime && f.gpuRenderEndTime;
+        empty = full ? 0 : empty + 1;
+        if (empty >= 6)
+            g_wantBasicWhy = "no complete frame in the driver's report for 3 s", g_wantBasic = true;
+        else if (bad >= 10)
+            g_wantBasicWhy = "frame ids repeated or out of order", g_wantBasic = true;
+    }
     if (sok)
         InterlockedExchange(&g_reflexActive, s.lowLatencyMode); // the driver takes a moment to report it
 }
@@ -2281,6 +2316,8 @@ static void ApplyReflex()
     want |= (g_cfg.reflexMarkerOpt && g_cfg.reflexMarkers) << 4; // re-apply when either changes
     if (want == g_reflexApplied || !g_reflexDev)
         return;
+    if ((want & 15) && !(g_reflexApplied & 15))
+        g_reflexOnAt = NowSec();
     g_reflexApplied = want;
     want &= 15;
     nv::SleepModeParams p = {};
@@ -2368,7 +2405,7 @@ static void SimFrameStart(bool gameThread, bool sleep)
 // Called first thing in every hooked input / message function.
 static void FrameSource(int src)
 {
-    if (!g_reflexDev || t_inMod || !ReflexActive())
+    if (!g_reflexDev || t_inMod || !ReflexActive() || g_cfg.reflexBasic)
         return;
     DWORD tid = GetCurrentThreadId();
     SrcStat* row = g_src[src];
@@ -2536,9 +2573,10 @@ static void EvaluateFrameSources()
 }
 
 // Render thread: first D3D call of a frame (from the context hooks) or Present, whichever comes first.
+static volatile bool g_reflexTestStuck; // command "reflexteststuck": no RENDERSUBMIT_START (watchdog test)
 static void ReflexRenderStart()
 {
-    if (GetCurrentThreadId() != g_ctxTid)
+    if (GetCurrentThreadId() != g_ctxTid || g_reflexTestStuck)
         return;
     g_rsPending = false;
     uint64_t e = (uint64_t)g_simEnded, s = (uint64_t)g_simId;
@@ -2590,8 +2628,14 @@ static void ReflexPresent(IDXGISwapChain* sc, bool before)
         ApplyReflex();
         if (g_cfg.reflexBasic)
             return;
-        if (!g_ctxTid)
-            g_ctxTid = GetCurrentThreadId();
+        DWORD me = GetCurrentThreadId(); // UE4 can present from another thread after loading
+        if (g_ctxTid != me)
+        {
+            static int logged;
+            if (g_ctxTid && logged++ < 8)
+                Log("Reflex: frames now presented from thread %lu (was %lu)", me, (unsigned long)g_ctxTid);
+            g_ctxTid = me, g_renderValid = false;
+        }
         if (g_rsPending)
             ReflexRenderStart();
         if (g_renderValid)
@@ -2610,7 +2654,17 @@ static void ReflexPresent(IDXGISwapChain* sc, bool before)
     }
     if (g_renderValid)
         Marker(nv::PRESENT_END, g_renderId);
+    g_renderValid = false; // the next frame needs its own RENDERSUBMIT_START
     ReflexPoll();
+    if (g_wantBasic && !g_cfg.reflexBasic)
+    {
+        g_cfg.reflexBasic = 1, g_cfg.reflexMarkers = 0, g_cfg.reflexSleep = 2, g_ui.reflexSleep = 2;
+        g_rsPending = false;
+        SetSleepSite();
+        Log("Reflex: %s: switched to basic Reflex (sleep after Present, no markers) for this session",
+            g_wantBasicWhy);
+        return;
+    }
     bool sleepHere = g_cfg.reflexSleep != 0 && !g_sleepGame;
     if (g_simSrc < 0)
         SimFrameStart(false, sleepHere); // the render thread's next frame starts here
@@ -3846,6 +3900,8 @@ static void RunCommandNow(const char* line)
         g_cfg.reflexMarkers = atoi(line + 14) != 0;
         Log("Reflex: latency markers %s", g_cfg.reflexMarkers ? "on" : "off");
     }
+    else if (!_stricmp(line, "reflexteststuck"))
+        g_reflexTestStuck = true, Log("Reflex: test: render frames get no RENDERSUBMIT_START (watchdog should trip)");
     else if (!_stricmp(line, "crumbs"))
         CrumbDump("command (test, device not lost)", S_OK), InterlockedExchange(&g_crDumpedFlag, 0);
     else if (!_stricmp(line, "reflextune"))
